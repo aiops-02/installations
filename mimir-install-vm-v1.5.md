@@ -24,6 +24,25 @@ Placeholders used below:
 | `<lts-ip>` | `lts_private_ip` |
 | `<monitoring-ip>` | monitoring VM **private** IP |
 | `<grafana-password>` | Grafana admin password |
+| Tenant ID | **`expense-vm`** (sent as the `X-Scope-OrgID` header) |
+
+### Tenant: `expense-vm`
+
+Mimir is **multi-tenant**: every write and every query belongs to a tenant, named by the HTTP header **`X-Scope-OrgID`**. This lab uses one tenant, **`expense-vm`**, set in every place that talks to Mimir:
+
+| Who talks to Mimir | How the tenant is sent |
+| --- | --- |
+| Prometheus `remote_write` | `headers: { X-Scope-OrgID: expense-vm }` (Step 6) |
+| Grafana datasource | Custom HTTP header `X-Scope-OrgID: expense-vm` (Step 7) |
+| `curl` to `/prometheus/api/...` | `-H 'X-Scope-OrgID: expense-vm'` |
+| `mimirtool` | `--id=expense-vm` |
+
+A request **without** the header is rejected with `401 no org id`. Endpoints that are about Mimir itself, not tenant data (`/ready`, `/services`, `/config`, `/metrics`, `/ingester/ring`, `/distributor/all_user_stats`), need no header.
+
+To avoid typing it every time on the VMs:
+```bash
+echo "export MIMIR_TENANT=expense-vm" >> ~/.bashrc && source ~/.bashrc
+```
 
 ---
 
@@ -144,8 +163,8 @@ Paste the `cat > … <<'YAML'` block **on its own**, from `cat` down to the clos
 
 ```bash
 cat > /etc/mimir/mimir.yml <<'YAML'
-# Single tenant for the lab: everything is stored under tenant "anonymous".
-multitenancy_enabled: false
+# Multi-tenancy ON: every request must carry X-Scope-OrgID. Our tenant: expense-vm
+multitenancy_enabled: true
 
 server:
   http_listen_port: 9009
@@ -284,6 +303,8 @@ Add at the top level:
 remote_write:
   - name: mimir
     url: http://<lts-ip>:9009/api/v1/push
+    headers:
+      X-Scope-OrgID: expense-vm
     queue_config:
       capacity: 10000
       max_shards: 10
@@ -378,10 +399,42 @@ curl -f -u admin:<grafana-password> -H 'Content-Type: application/json' \
     "type": "prometheus",
     "access": "proxy",
     "url": "http://<lts-ip>:9009/prometheus",
-    "jsonData": {"httpMethod": "POST", "timeInterval": "15s"}
+    "jsonData": {"httpMethod": "POST", "timeInterval": "15s", "httpHeaderName1": "X-Scope-OrgID"},
+    "secureJsonData": {"httpHeaderValue1": "expense-vm"}
+  }'
+```
+Without the `X-Scope-OrgID` header, every panel on this datasource fails with `no org id`. In the UI the same setting is under the datasource → **HTTP headers** → Header `X-Scope-OrgID`, Value `expense-vm`.
+
+If you already created the datasource **without** the header, update it rather than recreate it:
+```bash
+curl -f -u admin:<grafana-password> -H 'Content-Type: application/json' \
+  -X PUT http://localhost:3000/api/datasources/uid/mimir -d '{
+    "name": "Mimir", "uid": "mimir", "type": "prometheus", "access": "proxy",
+    "url": "http://<lts-ip>:9009/prometheus",
+    "jsonData": {"httpMethod": "POST", "timeInterval": "15s", "httpHeaderName1": "X-Scope-OrgID"},
+    "secureJsonData": {"httpHeaderValue1": "expense-vm"}
   }'
 ```
 Note the URL: Mimir serves the Prometheus query API under **`/prometheus`**. Pushes go to `/api/v1/push`.
+
+---
+
+### Switching to the tenant (if Mimir already ran with `multitenancy_enabled: false`)
+
+With multi-tenancy off, everything went to the tenant **`anonymous`**. Tenants are fully separate: turning it on does **not** move old data to `expense-vm`. Do these in order:
+
+1. **LTS VM:** set `multitenancy_enabled: true` in `/etc/mimir/mimir.yml`, then `systemctl restart mimir`.
+2. **Monitoring VM:** add `headers: { X-Scope-OrgID: expense-vm }` to `remote_write` (Step 6a, or `terraform apply` with v1.5), reload Prometheus. Until then the edge log shows `401 no org id` and `samples_failed` rises.
+3. **Grafana:** update the `Mimir` datasource with the header (the `PUT` above).
+4. **Rules:** load them under the new tenant and remove the old copies:
+   ```bash
+   mimirtool rules load --address=http://localhost:9009 --id=expense-vm /etc/mimir/rules-src/*.yml
+   mimirtool rules delete --address=http://localhost:9009 --id=anonymous expense-slo slo_30d
+   mimirtool rules delete --address=http://localhost:9009 --id=anonymous expense-slo monthly_comparison
+   mimirtool rules list --address=http://localhost:9009 --id=anonymous      # empty
+   mimirtool rules list --address=http://localhost:9009 --id=expense-vm     # expense-slo groups
+   ```
+5. **Old data** stays in S3 under `blocks/anonymous/` until retention removes it. You can still read it with `-H 'X-Scope-OrgID: anonymous'`. New data goes to `blocks/expense-vm/`.
 
 ---
 
@@ -399,9 +452,11 @@ prometheus_remote_storage_queue_highest_sent_timestamp_seconds            # a fe
 
 In Mimir (from the monitoring VM):
 ```bash
-curl http://<lts-ip>:9009/distributor/all_user_stats      # tenant "anonymous", series and ingest rate
-curl -G http://<lts-ip>:9009/prometheus/api/v1/query \
+curl http://<lts-ip>:9009/distributor/all_user_stats      # tenant "expense-vm", series and ingest rate
+curl -G -H 'X-Scope-OrgID: expense-vm' http://<lts-ip>:9009/prometheus/api/v1/query \
   --data-urlencode 'query=count by (cluster) (up)'
+curl -G http://<lts-ip>:9009/prometheus/api/v1/query \
+  --data-urlencode 'query=up'                              # no header → 401 "no org id"  (expected)
 ```
 
 In Grafana → Explore → datasource **Mimir**, time range **Last 15 minutes** (Mimir only has data from now on):
@@ -411,7 +466,7 @@ cortex_ingester_memory_series
 ```
 Use **Table view** to see every label, including `cluster`. The legend doesn't always show every label; if `up{cluster="expense-vm"}` returns data, the label is there.
 
-**"No data" on a long time range?** On "Last 30 days" Grafana evaluates the query only once per hour (step = 1h), each time looking back 5 minutes. If Mimir has only a few minutes of data, no evaluation point falls inside it. Use a short range until Mimir has more history, or check with the API (`curl -G …/prometheus/api/v1/query`) before blaming the setup.
+**"No data" on a long time range?** On "Last 30 days" Grafana evaluates the query only once per hour (step = 1h), each time looking back 5 minutes. If Mimir has only a few minutes of data, no evaluation point falls inside it. Use a short range until Mimir has more history, or check with the API (`curl -G -H 'X-Scope-OrgID: expense-vm' …/prometheus/api/v1/query`) before blaming the setup.
 
 ---
 
@@ -484,15 +539,15 @@ groups:
 Load and check. `mimirtool` takes **file names**, not a folder (`'rules-src' is a directory` means you passed the folder):
 ```bash
 mimirtool rules check /etc/mimir/rules-src/slo-30d-rules.yml
-mimirtool rules load --address=http://localhost:9009 --id=anonymous /etc/mimir/rules-src/*.yml
-mimirtool rules list --address=http://localhost:9009 --id=anonymous
+mimirtool rules load --address=http://localhost:9009 --id=expense-vm /etc/mimir/rules-src/*.yml
+mimirtool rules list --address=http://localhost:9009 --id=expense-vm
 ```
 `rules list` must show `expense-slo | slo_30d` and `expense-slo | monthly_comparison`. Only the header means nothing was loaded.
 
-**Where the rules really live:** unlike Prometheus, Mimir doesn't read this file. `mimirtool` uploads it through the ruler API, Mimir stores it in **S3** (`ruler/anonymous/expense-slo/…`) and the ruler keeps a working copy in `/var/lib/mimir/rules/`. The file in `rules-src` is only the source: editing it changes nothing until you load it again.
+**Where the rules really live:** unlike Prometheus, Mimir doesn't read this file. `mimirtool` uploads it through the ruler API, Mimir stores it in **S3** (`ruler/expense-vm/expense-slo/…`) and the ruler keeps a working copy in `/var/lib/mimir/rules/`. The file in `rules-src` is only the source: editing it changes nothing until you load it again.
 ```bash
 aws s3 ls s3://<bucket>/ruler/ --recursive
-mimirtool rules print --address=http://localhost:9009 --id=anonymous
+mimirtool rules print --address=http://localhost:9009 --id=expense-vm
 journalctl -u mimir --since "5 min ago" | grep -i ruler
 ```
 
@@ -640,18 +695,18 @@ The ingester cuts **2-hour blocks aligned to UTC** (in IST: 13:30–15:30, 15:30
 
 On the LTS VM:
 ```bash
-ls -l /var/lib/mimir/tsdb/anonymous/            # local head, WAL and blocks waiting to ship
+ls -l /var/lib/mimir/tsdb/expense-vm/            # local head, WAL and blocks waiting to ship
 aws s3 ls s3://<bucket>/ --recursive | head -30
 ```
 ```
 blocks/__mimir_cluster/mimir_cluster_seed.json    ← written at Mimir start, not metric data
-blocks/anonymous/01J…/meta.json                   ← your first block
-blocks/anonymous/01J…/index
-blocks/anonymous/01J…/chunks/000001
-blocks/anonymous/bucket-index.json.gz             ← the compactor's list of blocks
+blocks/expense-vm/01J…/meta.json                   ← your first block
+blocks/expense-vm/01J…/index
+blocks/expense-vm/01J…/chunks/000001
+blocks/expense-vm/bucket-index.json.gz             ← the compactor's list of blocks
 ```
 ```bash
-aws s3 cp s3://<bucket>/blocks/anonymous/<block-id>/meta.json - | jq '.minTime, .maxTime, .stats'
+aws s3 cp s3://<bucket>/blocks/expense-vm/<block-id>/meta.json - | jq '.minTime, .maxTime, .stats'
 ```
 
 ### Storage class (lifecycle)
@@ -703,7 +758,7 @@ November 2026 (30 days), month in IST, ends 1 Dec 2026 00:00 IST = `1796063400`:
 
 Or with the API, e.g. from a cron job on the 1st:
 ```bash
-curl -G http://<lts-ip>:9009/prometheus/api/v1/query \
+curl -G -H 'X-Scope-OrgID: expense-vm' http://<lts-ip>:9009/prometheus/api/v1/query \
   --data-urlencode 'query=1 - (sum(sum_over_time(cluster:http_requests_5xx:increase1h{cluster="expense-vm"}[30d])) / sum(sum_over_time(cluster:http_requests_valid:increase1h{cluster="expense-vm"}[30d])))' \
   --data-urlencode 'time=2026-12-01T00:00:00+05:30'
 ```
@@ -882,6 +937,8 @@ Put the lag, pending, shards (running vs desired), failed/retried and p99 push t
 | `curl -s localhost:9009/...` prints nothing | Run on the **monitoring** VM, where nothing listens on 9009, and `-s` hid the error | Run it on the LTS VM, or use `<lts-ip>` from the monitoring VM; drop `-s` while debugging |
 | Mimir has no scrape targets on the edge | `mimir` / LTS node jobs not added | Step 6a scrape jobs |
 | Grafana "No data" on Last 30 days | 1-hour step over only minutes of data | Short time range, or check with the API (Step 8) |
+| `401 no org id` from Mimir (curl, Grafana, Prometheus log) | Request without the tenant header | Add `X-Scope-OrgID: expense-vm` (remote_write `headers`, Grafana HTTP header, `curl -H`, `mimirtool --id`) |
+| Data visible with one tenant, not the other | Data was written under another tenant (e.g. `anonymous` before multi-tenancy was turned on) | Tenants are fully separate. Query with the tenant the data was written with (see Switching to the tenant) |
 | `'rules-src' is a directory` | Passed a folder to `mimirtool` | Pass files: `/etc/mimir/rules-src/*.yml` (Step 9) |
 | 30-day dashboard shows edge Prometheus data | Datasource created in the UI with a random uid, so Grafana fell back to the default | Datasource with uid `mimir` via the API (Step 7), then re-import |
 
@@ -892,12 +949,12 @@ Put the lag, pending, shards (running vs desired), failed/retried and p99 push t
 - [ ] `aws sts get-caller-identity` on the LTS VM shows `expense-mimir-role`
 - [ ] `id mimir` shows group `mimir`; `curl <lts-ip>:9009/ready` → `ready`; `/services` all Running
 - [ ] Edge: `samples_total` rising, `failed` 0, lag a few seconds
-- [ ] Mimir: `count by (cluster) (up)` shows `cluster="expense-vm"`
+- [ ] `all_user_stats` shows tenant **`expense-vm`**; `count by (cluster) (up)` (with the header) shows `cluster="expense-vm"`
 - [ ] `up{tier="lts"}` = 1 on the edge (mimir + node targets)
 - [ ] Grafana datasource `Mimir` with uid **`mimir`** (checked with the API, Step 7)
 - [ ] `mimirtool rules list` shows `expense-slo`; `sli:availability:ratio_rate30d` returns a value
 - [ ] Dashboard *Expense SLO 30d & SLA (Mimir)* imported
-- [ ] After ~3 h: `blocks/anonymous/<ULID>/` in S3
+- [ ] After ~3 h: `blocks/expense-vm/<ULID>/` in S3
 - [ ] Lifecycle rule applied
 
 ---
