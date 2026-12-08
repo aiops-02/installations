@@ -34,20 +34,18 @@ The top row is phase 2 (the app behind the ALB, each tier exposing `/metrics`); 
 
 Phase 1 is already done before the session. Today we run phases 2 and 3.
 
-**The one rule:** every deploy command only points at a file (`kubectl apply -f`, `helm upgrade --install -f`, or the kustomize pipe in 3.3). To change the cluster, change a file. Checks (`get`, `describe`, `logs`, `curl`) are free.
+**The one rule:** every deploy command only points at a file (`kubectl apply -f`, `kubectl apply -k`, `helm upgrade --install -f`). To change the cluster, change a file. Checks (`get`, `describe`, `logs`, `curl`) are free.
 
-**The one exception: your settings.** Each student has their own domain and alert email addresses, set once in `deploy/settings.env`. Files that need them say `${DOMAIN}`, `${ALERT_EMAIL_FROM}`, `${ALERT_EMAIL_TO}`, and `deploy/render.sh` fills them in on the way to the cluster: `... | deploy/render.sh | kubectl apply -f -` or `deploy/render.sh <file> | helm ... -f -`.
+**Your values.** Each student's domain and alert email addresses are written in the files themselves, on lines marked `# CHANGE-ME`. Edit them once before phase 3 (see Before you start); every file is then applied exactly as it is.
 
 The repo `aiops-v2/expense-infra-eks-v1.2`:
 
 ```text
 deploy/
-  settings.env                     DOMAIN, ALERT_EMAIL_FROM, ALERT_EMAIL_TO: the ONLY place
-  render.sh                        fills the ${...} settings in (file or stdin -> stdout)
   namespaces.yaml                  expense, monitoring
   secrets.example/                 4 Secret YAMLs with placeholders (in Git)
   secrets/                         your filled copies (NOT in Git)
-  app/                             PHASE 2  kubectl apply -f   (no settings inside)
+  app/                             PHASE 2  kubectl apply -f
     mysql.yaml                     StatefulSet: mysql + mysqld-exporter sidecar, 5Gi gp3 disk
     exporter-user-job.yaml         creates the MySQL 'exporter' user
     backend.yaml                   Deployment x2, metrics on 9101
@@ -55,16 +53,16 @@ deploy/
     pdb.yaml                       keep 1 pod of each during node drains
     targetgroupbinding.yaml        frontend pods -> ALB target group
   monitoring/
-    kps-values.yaml                PHASE 3a  helm (URLs and alert emails use ${...})
+    kps-values.yaml                PHASE 3a  helm (domain + alert emails: CHANGE-ME lines)
     blackbox-values.yaml           PHASE 3a  helm: probe modules
-    objects/                       PHASE 3b  kustomize | render.sh | kubectl apply
+    objects/                       PHASE 3b  kubectl apply -k
       servicemonitors.yaml         what to scrape
       rules/expense-rules.yaml     recording rules, SLOs, alerts
-      scrapeconfigs.yaml           blackbox probe jobs (targets say ${DOMAIN})
+      scrapeconfigs.yaml           blackbox probe jobs (targets: CHANGE-ME domain)
       targetgroupbindings.yaml     Grafana, Prometheus, Alertmanager -> ALB
       dashboards/*.json            4 dashboards
       kustomization.yaml           the list + dashboards -> ConfigMaps
-  loadtest/k6-<profile>.yaml       smoke, steady, spike, mixed (BASE_URL says ${DOMAIN})
+  loadtest/k6-<profile>.yaml       smoke, steady, spike, mixed (BASE_URL: CHANGE-ME domain)
   deploy.sh                        app | monitoring | all | loadtest <profile>
 ```
 
@@ -87,15 +85,15 @@ A CRD is a form template, an object is a filled form, and an Operator is the cle
 | --- | --- | --- |
 | `prometheus.yml` global, retention flags, `remote_write` | `kps-values.yaml` -> `prometheus.prometheusSpec` | `helm upgrade kps` (3.1) |
 | `alertmanager.yml` | `kps-values.yaml` -> `alertmanager.config` | `helm upgrade kps` (3.1) |
-| `prometheus.yml` `scrape_configs` | `servicemonitors.yaml`, `scrapeconfigs.yaml` | the kustomize pipe (3.3) |
-| `/etc/prometheus/rules/*.yml` | `rules/expense-rules.yaml` | the kustomize pipe (3.3) |
+| `prometheus.yml` `scrape_configs` | `servicemonitors.yaml`, `scrapeconfigs.yaml` | `kubectl apply -k` (3.3) |
+| `/etc/prometheus/rules/*.yml` | `rules/expense-rules.yaml` | `kubectl apply -k` (3.3) |
 | `curl -X POST /-/reload` | nothing | the config-reloader sidecar does it |
 
 **The five Kubernetes metric sources kps scrapes for free:** node-exporter (the machine), kubelet/cAdvisor (each container's CPU and memory), kube-state-metrics (are the objects as desired: replicas, restarts, OOMKilled), CoreDNS (can services find each other), API server (can the cluster be managed). etcd, scheduler, controller-manager and kube-proxy are switched off: AWS runs the control plane and we cannot scrape it.
 
 ## Before you start
 
-You need a working workstation, the repo, your settings, and four filled Secret files; nothing is deployed yet.
+You need a working workstation, the repo, your domain and emails in the files, and four filled Secret files; nothing is deployed yet.
 
 **1. Workstation and cluster**
 
@@ -110,25 +108,25 @@ curl -I https://expense.<your-domain>          # 503: ALB, cert and DNS work, no
 **2. The repo**
 
 ```bash
-cd ~ && git clone https://github.com/aiops-v2/expense-infra-eks-v1.2.git && cd expense-infra-eks-v1.2
+cd ~ && git clone https://github.com/aiops-02/expense-infra-eks-v1.git && cd expense-infra-eks-v1
 cat deploy/versions.yaml                       # kube-prometheus-stack 94.5.0, blackbox 12.1.0
 ```
 
-**Your settings** in `deploy/settings.env`, three lines:
-
-| Setting | Value | Used for |
-| --- | --- | --- |
-| `DOMAIN` | the same as `domain_name` in your `terraform.tfvars`, lower case | Prometheus/Alertmanager/Grafana URLs, blackbox targets, k6 |
-| `ALERT_EMAIL_FROM` | the Gmail account your app password belongs to (also the SMTP login) | critical-alert email sender |
-| `ALERT_EMAIL_TO` | who receives critical alerts | critical-alert email recipient |
+**Your domain and alert emails.** Every line you must change ends with `# CHANGE-ME`:
 
 ```bash
-vi deploy/settings.env                                   # DOMAIN=..., ALERT_EMAIL_FROM=..., ALERT_EMAIL_TO=...
-deploy/render.sh deploy/monitoring/kps-values.yaml | grep -n -E 'https://|to:|from:|auth_username'
-#   your domain in the URLs, your addresses in the email receiver
+grep -rn 'CHANGE-ME' deploy/          # the domain (kps-values, scrapeconfigs, k6 files) and the 3 alert email lines
+vi deploy/monitoring/kps-values.yaml deploy/monitoring/objects/scrapeconfigs.yaml deploy/loadtest/k6-*.yaml
+grep -rn 'daws90s.shop\|info@joindevops.com' deploy/   # nothing left, unless those ARE your values
 ```
 
-`deploy/deploy.sh` prints these settings before it applies anything, so a wrong address shows up straight away.
+| What | Value |
+| --- | --- |
+| Domain | the same as `domain_name` in your `terraform.tfvars`, lower case |
+| Email `from` and `auth_username` | the Gmail account your app password belongs to (it is also the SMTP login) |
+| Email `to` | who receives critical alerts |
+
+Commit these edits to your own fork or branch so the next class starts with your values.
 
 **3. Secrets** (stay on the workstation, never in Git)
 
@@ -254,14 +252,11 @@ Components you don't mention keep the chart's default (on). Helm turns these val
 helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
 helm repo update
 
-deploy/render.sh deploy/monitoring/kps-values.yaml | grep -n https://   # preview: URLs with your domain
+grep -n 'CHANGE-ME' deploy/monitoring/kps-values.yaml           # your domain and emails are in place
 
-deploy/render.sh deploy/monitoring/kps-values.yaml \
-  | helm upgrade --install kps prometheus-community/kube-prometheus-stack -n monitoring \
-      --version 94.5.0 -f - --wait --timeout 10m
+helm upgrade --install kps prometheus-community/kube-prometheus-stack -n monitoring \
+  --version 94.5.0 -f deploy/monitoring/kps-values.yaml --wait --timeout 10m
 ```
-
-`-f -` makes Helm read the values from the pipe, after `render.sh` filled in your settings.
 
 It takes 3 to 6 minutes. Then check the forms and what the Operator built:
 
@@ -296,18 +291,17 @@ Read the files in `deploy/monitoring/objects/`:
 Open Prometheus -> Status -> Targets in the laptop browser once the tools are reachable, then:
 
 ```bash
-# preview: what will be applied, with your domain filled in
-kubectl kustomize deploy/monitoring/objects/ | deploy/render.sh | grep -E '^kind:|^  name:|https?://'
+# preview: exactly what will be applied
+kubectl kustomize deploy/monitoring/objects/ | grep -E '^kind:|^  name:|https?://'
 
-# apply: build -> fill ${DOMAIN} -> apply
-kubectl kustomize deploy/monitoring/objects/ | deploy/render.sh | kubectl apply -f -
+kubectl apply -k deploy/monitoring/objects/
 
 kubectl -n expense get servicemonitors,prometheusrules
 kubectl -n monitoring get scrapeconfig,targetgroupbinding
 kubectl -n monitoring get configmap -l grafana_dashboard=1
 ```
 
-Don't use `kubectl apply -k deploy/monitoring/objects/` directly: it skips `render.sh`, and the blackbox targets would contain the literal text `${DOMAIN}`. `kubectl delete -k` is fine (it goes by name).
+`-k` means Kustomize: kubectl reads `kustomization.yaml`, takes the listed files, builds the dashboard ConfigMaps, and applies the result.
 
 From the laptop browser (the tools only answer your admin IP; from the workstation they return 404):
 
@@ -353,7 +347,7 @@ This is the file you wrote by hand on the VM, now generated from objects.
 | # | Break | What you see | Restore |
 | --- | --- | --- | --- |
 | 1 | Reconcile: `kubectl -n monitoring scale statefulset prometheus-kps-prometheus --replicas=0` | Back to 1 within seconds: the form says 1 | nothing to do |
-| 2 | Silent label: `kubectl -n expense label servicemonitor backend release-` | The backend target disappears, no error anywhere | `kubectl kustomize deploy/monitoring/objects/ \| deploy/render.sh \| kubectl apply -f -` |
+| 2 | Silent label: `kubectl -n expense label servicemonitor backend release-` | The backend target disappears, no error anywhere | `kubectl apply -k deploy/monitoring/objects/` |
 | 3 | Bad rule: apply a PrometheusRule whose `expr` is `sum(rate(http_requests_total[5m])` (missing bracket) | Rejected at `kubectl apply` by the admission webhook | nothing to do |
 | 4 | Alert to Slack: `kubectl -n expense scale deploy/backend --replicas=0` | `BackendDown` Pending -> Firing after 2 minutes; Slack message (critical also emails) | `kubectl apply -f deploy/app/backend.yaml` (the file says 2) -> RESOLVED |
 | 5 | Not collected without Prometheus: compare `up{namespace="expense"}` history with phase 2 time | No data before phase 3 | nothing to do |
@@ -363,12 +357,12 @@ Drill 2 is the lesson people remember: a ServiceMonitor without `release: kps` i
 **Load**
 
 ```bash
-deploy/deploy.sh loadtest smoke                      # deletes the previous run, applies k6-smoke with your domain
+deploy/deploy.sh loadtest smoke                      # deletes the previous run, applies k6-smoke
 kubectl -n expense logs -f job/k6-smoke
 deploy/deploy.sh loadtest steady                     # watch expense-panels and slo-eks fill
 ```
 
-By hand it is `deploy/render.sh deploy/loadtest/k6-smoke.yaml | kubectl apply -f -`; run `kubectl -n expense delete job k6-smoke` first if it ran before.
+By hand: `kubectl -n expense delete job k6-smoke --ignore-not-found` then `kubectl apply -f deploy/loadtest/k6-smoke.yaml`.
 
 ## How to change things
 
@@ -376,13 +370,13 @@ Every change is: edit the file, check it offline, apply that file, verify, commi
 
 | You want to | Edit | Apply with |
 | --- | --- | --- |
-| A recording rule, an alert, an SLO target | `deploy/monitoring/objects/rules/expense-rules.yaml` | `kubectl kustomize deploy/monitoring/objects/ \| deploy/render.sh \| kubectl apply -f -` |
+| A recording rule, an alert, an SLO target | `deploy/monitoring/objects/rules/expense-rules.yaml` | `kubectl apply -k deploy/monitoring/objects/` |
 | Scrape a new Service | add a ServiceMonitor to `servicemonitors.yaml` (`release: kps`, port name) | same as above |
 | Scrape a VM or IP outside the cluster | add a ScrapeConfig with `staticConfigs` | same as above |
 | A dashboard | JSON into `objects/dashboards/` + one entry in `kustomization.yaml` | same as above |
-| Retention, intervals, disk, external labels, remote write | `kps-values.yaml` -> `prometheus.prometheusSpec` | the kps command from 3.1 (`render.sh ... \| helm upgrade ... -f -`) |
+| Retention, intervals, disk, external labels, remote write | `kps-values.yaml` -> `prometheus.prometheusSpec` | the kps command from 3.1 (`helm upgrade --install kps ... -f deploy/monitoring/kps-values.yaml`) |
 | Alertmanager routes and receivers | `kps-values.yaml` -> `alertmanager.config` | the kps command from 3.1 |
-| The domain or the alert email addresses | `deploy/settings.env` (and `domain_name` in `terraform.tfvars`) | `deploy/deploy.sh monitoring` |
+| The domain or the alert email addresses | the `# CHANGE-ME` lines (`grep -rn CHANGE-ME deploy/`) | `deploy/deploy.sh monitoring` |
 | The app (replicas, image, env) | `deploy/app/<tier>.yaml` | `kubectl apply -f deploy/app/<tier>.yaml` |
 | nginx config | `deploy/app/frontend.yaml` | apply + `kubectl -n expense rollout restart deploy/frontend` |
 | A password or webhook | `deploy/secrets/*.yaml` | `kubectl apply -f deploy/secrets/` + restart the pod that reads it |
@@ -406,12 +400,12 @@ Check it offline, then apply:
 ```bash
 yq '.spec' deploy/monitoring/objects/rules/expense-rules.yaml > /tmp/rules.yaml
 promtool check rules /tmp/rules.yaml
-kubectl kustomize deploy/monitoring/objects/ | deploy/render.sh | kubectl apply -f -
+kubectl apply -k deploy/monitoring/objects/
 ```
 
 Prometheus -> Alerts shows it `Inactive`. To prove it fires, lower the threshold to `> 0` and delete a backend pod; then put it back.
 
-**Example: a new dashboard.** Build it in Grafana, export the JSON model, set a fixed `uid` and datasource `{"type":"prometheus","uid":"prometheus"}`, save it as `objects/dashboards/<name>.json`, copy one `configMapGenerator` entry in `kustomization.yaml` for it, and apply with the kustomize pipe above. A dashboard saved only in the Grafana UI is lost when the cluster is rebuilt.
+**Example: a new dashboard.** Build it in Grafana, export the JSON model, set a fixed `uid` and datasource `{"type":"prometheus","uid":"prometheus"}`, save it as `objects/dashboards/<name>.json`, copy one `configMapGenerator` entry in `kustomization.yaml` for it, and run `kubectl apply -k deploy/monitoring/objects/`. A dashboard saved only in the Grafana UI is lost when the cluster is rebuilt.
 
 **Removing something:** `kubectl apply` does not delete objects you removed from a file. Run `kubectl delete -f <file>` (or delete by name) first, then remove it from Git.
 
@@ -433,13 +427,13 @@ kubectl get pv                                        # wait until empty
 cd expense-infra-eks-v1.2/terraform && terraform destroy
 ```
 
-Next class from zero: `terraform apply` on the laptop, then on the workstation clone, set `deploy/settings.env`, fill `deploy/secrets/`, and run `deploy/deploy.sh all` (phases 2 and 3 in one go).
+Next class from zero: `terraform apply` on the laptop, then on the workstation clone, check the `# CHANGE-ME` lines, fill `deploy/secrets/`, and run `deploy/deploy.sh all` (phases 2 and 3 in one go).
 
 | Error | Cause | Fix |
 | --- | --- | --- |
-| `render.sh`: `DOMAIN='...' is not a domain` (or an email error) | A `settings.env` value is malformed: domain with upper case, quotes, spaces or no dot, or an email that isn't an address | One line each: `DOMAIN=yourdomain.com`, `ALERT_EMAIL_FROM=you@gmail.com`, `ALERT_EMAIL_TO=you@example.com` |
-| Blackbox targets show `${DOMAIN}` literally, probes fail | Objects applied with `kubectl apply -k` (skipped render.sh) | Re-apply with `kubectl kustomize deploy/monitoring/objects/ \| deploy/render.sh \| kubectl apply -f -` |
-| Alert links or Grafana redirects point at the wrong domain | `settings.env` differs from `domain_name` in `terraform.tfvars` | Make them equal, rerun the kps command |
+| Probes fail, alert links or Grafana redirects show the course domain | The `# CHANGE-ME` lines were not edited | `grep -rn CHANGE-ME deploy/`, edit, rerun the kps command and `kubectl apply -k deploy/monitoring/objects/` |
+| Grafana redirects or alert links point at a wrong domain | Domain in `kps-values.yaml` differs from `domain_name` in `terraform.tfvars` | Make them equal, rerun the kps command |
+| Critical-alert email not sent | `from`/`auth_username` is not the Gmail account of the app password | Fix the CHANGE-ME email lines, rerun the kps command |
 | `grep -c CHANGE_ME` never reaches 0 | Line 1 comment of each example contains the word | `sed -i '1{/CHANGE_ME/d}' deploy/secrets/*.yaml` |
 | Backend log `JWT_SECRET must be at least 32 characters` | Secret too short | `openssl rand -hex 32` -> file -> `kubectl apply -f deploy/secrets/` -> `kubectl -n expense rollout restart deploy/backend` |
 | `mysql_up 0` | `.my.cnf` password differs from `EXPORTER_PASSWORD`, or the Job failed | Make them equal, apply secrets, re-apply the Job, `kubectl -n expense delete pod mysql-0` |

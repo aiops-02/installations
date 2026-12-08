@@ -1,0 +1,68 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: fruits.farm.example.com
+spec:
+  group: farm.example.com
+  scope: Namespaced
+  names:
+    plural: fruits
+    singular: fruit
+    kind: Fruit
+    shortNames:
+      - fr
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required: ["name", "color", "count"]
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                color:
+                  type: string
+                count:
+                  type: integer
+                  minimum: 0
+                weightGrams:
+                  type: integer
+                  minimum: 0
+                origin:
+                  type: string
+                organic:
+                  type: boolean
+                  default: false
+                ripeness:
+                  type: string
+                  enum: ["unripe", "ripe", "overripe"]
+                  default: "ripe"
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Name
+          type: string
+          jsonPath: .spec.name
+        - name: Color
+          type: string
+          jsonPath: .spec.color
+        - name: Count
+          type: integer
+          jsonPath: .spec.count
+        - name: Ripeness
+          type: string
+          jsonPath: .spec.ripeness
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp

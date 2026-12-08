@@ -1,0 +1,12 @@
+apiVersion: farm.example.com/v1
+kind: Fruit
+metadata:
+  name: apple-basket
+spec:
+  name: Apple
+  color: red
+  count: 2
+  weightGrams: 180
+  origin: Kashmir
+  organic: true
+  ripeness: ripe
