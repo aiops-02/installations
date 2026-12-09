@@ -2,7 +2,7 @@
 
 2026-12-09 · Sivakumar Reddy
 
-One `terraform apply` builds the cluster, the expense app, monitoring, alerts and dashboards. Then we learn **who owns which alert** and break things on purpose to watch each alert reach the right team. Repo: `aiops-v2/expense-infra-eks-v1.3`, built from `infra-spec-eks-v1.3.md` (updated 2026-12-09 with what Claude Code actually built). If a file name differs in the repo, trust the repo and fix this doc.
+One `terraform apply` builds the cluster, the expense app, monitoring, alerts and dashboards. Then we learn **what kube-prometheus-stack gives us**, **who owns which alert**, and break things on purpose to watch each alert reach the right team. Repo: `aiops-v2/expense-infra-eks-v1.3`, built from `infra-spec-eks-v1.3.md` (updated 2026-12-09 with what Claude Code actually built). If a file name differs in the repo, trust the repo and fix this doc.
 
 ---
 
@@ -14,10 +14,14 @@ Claude Code left everything staged, not committed:
 
 ```bash
 cd /c/learning/aiops-02/expense-infra-eks-v1.3
-git status                       # terraform.tfvars and *.tfstate must NOT be listed
+git status                                               # terraform.tfvars and *.tfstate must NOT be listed
+git ls-files | grep -E 'tfstate|terraform\.tfvars$'      # must print nothing
+grep -n 'hooks.slack' terraform/terraform.tfvars.example # must print nothing: placeholders only
 git commit -m "eks v1.3: one apply, ownership-based alerting, drills"
 git push -u origin main
 ```
+
+GitHub **push protection** blocks any commit containing a Slack webhook URL (even a fake one that looks real). If it blocks: remove the secret, `git commit --amend --no-edit`, check `git log -p | grep hooks.slack` prints nothing, push again. Never click "allow secret".
 
 ### A1. Before the first time: remove v1.2
 
@@ -54,7 +58,7 @@ vi terraform.tfvars
 | `alert_email_from` | the Gmail account of that app password |
 | `alert_email_expense` / `alert_email_platform` | who gets critical e-mails for each team (can be the same address) |
 
-These are the only edits. Every other password is a lab value in Git (MySQL, JWT, Grafana `admin / ExpenseLab@123`).
+These are the only edits, and `terraform.tfvars` never goes into Git. Every other password is a lab value in Git (MySQL, JWT, Grafana `admin / ExpenseLab@123`).
 
 ```bash
 terraform init
@@ -95,7 +99,17 @@ kubectl -n expense get pods                                  # mysql-0 2/2, back
 kubectl get ns -L team                                       # the owner column
 kubectl -n expense get alertmanagerconfig,prometheusrule,servicemonitor
 kubectl -n monitoring get prometheusrule pod-health
-kubectl apply --dry-run=client -f drills/ -R                 # drills are valid (never checked with kubectl on the laptop)
+kubectl apply --dry-run=client -f drills/ -R                 # every drill file is a valid Kubernetes object
+```
+
+`--dry-run=client` reads every YAML file and checks it is a valid Kubernetes object (YAML, `apiVersion`, `kind`, `name`, fields), prints `created (dry run)` and **sends nothing** to the cluster. `-R` goes into subfolders too; `.md` files are skipped. The drills pass because they are broken only **at runtime** (a missing image tag, a missing secret key, 16 CPUs requested), not as files.
+
+PromQL (Prometheus → Graph), to prove the namespace enforcement didn't break the platform's own metrics:
+
+```promql
+count by (namespace) (kube_pod_info)                       # expense, monitoring, kube-system… not only monitoring
+container_memory_working_set_bytes{namespace="expense"}    # has series
+mysql_up                                                   # 1
 ```
 
 **Check the routing for real (once, first class).** Claude Code tested the routes against an emulation of the Operator; this checks the real generated config:
@@ -111,13 +125,140 @@ amtool config routes test --config.file=/tmp/am.yaml alertname=NodeNotReady team
 amtool config routes test --config.file=/tmp/am.yaml alertname=KubePersistentVolumeFillingUp team=platform namespace=expense severity=warning   # expense AND platform
 ```
 
-(The repo README has the same commands. If `amtool` isn't on the workstation, run it in the Alertmanager pod: `kubectl -n monitoring exec alertmanager-kps-alertmanager-0 -c alertmanager -- amtool …` with the config at `/etc/alertmanager/config_out/alertmanager.env.yaml`.) Any result different from the comment: stop and bring the output.
+(If `scripts/check.sh` is in the repo, `scripts/check.sh --live` runs the same tests. If `amtool` isn't on the workstation, run it in the Alertmanager pod: `kubectl -n monitoring exec alertmanager-kps-alertmanager-0 -c alertmanager -- amtool …` with the config at `/etc/alertmanager/config_out/alertmanager.env.yaml`.) Any result different from the comment: stop and bring the output.
 
 ---
 
-## Part B — Who owns which alert
+## Part B — The building block: kube-prometheus-stack (kps)
 
-### B1. The rules
+kube-prometheus-stack is **one Helm chart that installs a complete monitoring stack for a Kubernetes cluster**. The platform team installs and owns it; every app team uses it through a few small objects in its own namespace.
+
+### B1. What it installs
+
+| Component | Kind | What it does |
+| --- | --- | --- |
+| **Prometheus Operator** | Deployment | The controller: watches the CRD objects (B2) and creates / configures Prometheus and Alertmanager |
+| **Prometheus** | StatefulSet (made by the Operator) | Scrapes metrics, stores them (ours: 15 days), evaluates rules |
+| **Alertmanager** | StatefulSet (made by the Operator) | Groups, routes, inhibits, silences alerts; sends them to Slack / e-mail |
+| **Grafana** | Deployment (subchart) | Dashboards; a sidecar auto-loads dashboards and datasources from ConfigMaps |
+| **kube-state-metrics** | Deployment (subchart) | Turns Kubernetes **object state** into metrics: pod phase, restarts, waiting reasons, replicas, PVC phase, namespace labels… Our pod-health alerts are built on it |
+| **node-exporter** | DaemonSet (subchart) | One pod per node: CPU, memory, disk, network of the **machine** |
+| **Admission webhooks** | Job + webhook | Reject a broken `PrometheusRule` at `kubectl apply` time |
+
+It also scrapes, without installing anything: the **kubelet** and **cAdvisor** (container CPU/memory, throttling), the **API server**, **CoreDNS**. The control-plane parts AWS hides (etcd, scheduler, controller-manager, kube-proxy) are switched off in our values.
+
+**Subchart vs CRD.** `prometheus-node-exporter`, `kube-state-metrics` and `grafana` are **subcharts**: smaller charts kps pulls in as dependencies. They create ordinary objects (a DaemonSet, a Deployment, a Service, and a ServiceMonitor so Prometheus scrapes them). A top-level key in the values with a subchart's exact name passes settings straight into that subchart:
+
+```yaml
+nodeExporter:
+  enabled: true                # kps's own switch: install the subchart or not
+prometheus-node-exporter:      # settings handed to the subchart
+  resources:
+    requests: { cpu: 20m, memory: 32Mi }
+```
+
+**CRDs are object types the Operator understands. Subcharts are just apps the chart installs; no operator is involved.**
+
+### B2. The CRDs: object types you can create
+
+A **CRD** is a new kind of form Kubernetes accepts; an **object** is a filled form; the **Operator** reads the forms and does the work.
+
+| CRD | Who writes it (our model) | What the Operator does with it |
+| --- | --- | --- |
+| `Prometheus` | Platform (through the kps values) | Creates the Prometheus **StatefulSet**: retention, storage, external labels, remote write, which objects to pick up |
+| `Alertmanager` | Platform | Creates the Alertmanager **StatefulSet**; merges the teams' AlertmanagerConfigs |
+| `ServiceMonitor` | App team | Adds a scrape job: "scrape the pods behind this Service, on this port" |
+| `PodMonitor` | App team | Scrape pods directly, with no Service |
+| `ScrapeConfig` | App team / platform | Any scrape job: static targets outside the cluster, blackbox probes, file/HTTP discovery |
+| `Probe` | App team | Older, simpler way to define blackbox probes |
+| `PrometheusRule` | Both | Loaded as recording rules and alerts |
+| `AlertmanagerConfig` | App team | Merged into Alertmanager, **limited to its own namespace** |
+| `ThanosRuler`, `PrometheusAgent` | (not used) | Rules evaluated by Thanos; Prometheus in agent mode (scrape + remote-write only) |
+
+The Operator has **two jobs**:
+
+1. **Run the servers:** from a `Prometheus` / `Alertmanager` object it creates and keeps the StatefulSets (scale it to 0 by hand and it comes back: the object says 1).
+2. **Write their config:** it watches every ServiceMonitor, ScrapeConfig, PrometheusRule and AlertmanagerConfig (label `release: kps`) and **regenerates** `prometheus.yml`, the rule files and the Alertmanager config each time one changes. That's why nobody edits `prometheus.yml` by hand on Kubernetes: you add an object, the Operator rewrites the file, Prometheus reloads.
+
+Grafana is **not** run by the Operator: it is a plain Deployment from the subchart, and its sidecar loads every ConfigMap labelled `grafana_dashboard: "1"` as a dashboard.
+
+### B3. What it brings from day one
+
+- **≈ 150 default alerts**, in groups:
+
+| Group | Examples |
+| --- | --- |
+| `kubernetes-apps` (**switched off** in our values: our `pod-health` rules replace it with faster ones) | pod CrashLooping, deployment mismatch |
+| `kubernetes-resources` | CPU / memory overcommit, quota almost full |
+| `kubernetes-storage` | PV filling up, PV errors |
+| `kubernetes-system` | kubelet down, API errors, version mismatch |
+| `node-exporter` | disk filling, clock skew, network errors |
+| `prometheus`, `alertmanager`, `prometheus-operator` | the stack watching itself |
+| `general` | `Watchdog`, `TargetDown` |
+
+- **Recording rules** that pre-compute common queries (CPU/memory per namespace, pod, workload), used by the dashboards.
+- **≈ 25 Grafana dashboards** (folder "General"): Kubernetes compute resources (cluster / namespace / pod / workload), nodes, persistent volumes, networking, API server, CoreDNS, kubelet, Prometheus and Alertmanager themselves.
+- **A Grafana datasource** already pointing at Prometheus (ours has the fixed uid `prometheus`).
+
+### B4. What the platform tunes in the values (`k8s/platform/kps-values.yaml.tftpl`)
+
+| Area | Examples (ours) |
+| --- | --- |
+| Prometheus | `scrapeInterval` 15s, `retention` 15d / 8GB, PVC 10Gi gp3, `externalLabels` cluster/env, `remoteWrite` (later: Mimir), resources |
+| Which objects it picks up | the `release: kps` label rule, namespace selectors `{}` (all namespaces), `enforcedNamespaceLabel: namespace` + `excludedFromEnforcement` for `monitoring` |
+| Alertmanager | root route, receivers, inhibit rules, mounted Secrets (Slack, SMTP), which AlertmanagerConfigs to merge, `OnNamespace` matcher strategy |
+| Default rules / dashboards | groups on/off (`kubernetesApps: false`), extra labels (`team: platform`) |
+| Components | on/off (`kubeProxy`, `kubeEtcd`… off on EKS) |
+| kube-state-metrics | which object labels to expose (`namespaces=[team]` → `kube_namespace_labels{label_team}`) |
+| Grafana | admin Secret, `root_url`, dashboard sidecar (label, folders) |
+
+Change = edit the file → `terraform apply` (Terraform runs the `helm upgrade`).
+
+### B5. What kps does not do
+
+| Need | Tool (not in kps) |
+| --- | --- |
+| Logs | Loki + Alloy / Promtail |
+| Traces | Tempo / Jaeger + OTel Collector |
+| Long-term storage, many clusters in one view | Mimir / Thanos (kps only **sends** to them with `remoteWrite`) |
+| Probing URLs | blackbox exporter (separate chart, installed next to kps by the platform) |
+| App metrics | the app itself (`prom-client`) and its sidecar exporters (mysqld, nginx), owned by the app team |
+| Synthetic load | k6 |
+
+### B6. See it on the cluster
+
+```bash
+kubectl get crd | grep monitoring.coreos.com                 # the CRDs
+kubectl -n monitoring get deploy,sts,ds                       # Operator, Grafana, kube-state-metrics (deploy); Prometheus, Alertmanager (sts); node-exporter (ds)
+kubectl -n monitoring get prometheus,alertmanager             # the two server objects (the "filled forms")
+kubectl -n monitoring get prometheusrules                     # kps default rules + our pod-health
+kubectl -n monitoring get servicemonitors                     # what kps scrapes on its own
+kubectl -n monitoring get cm -l grafana_dashboard=1 | wc -l   # how many dashboards
+kubectl -n monitoring get secret prometheus-kps-prometheus \
+  -o jsonpath='{.data.prometheus\.yaml\.gz}' | base64 -d | gunzip | grep job_name   # the prometheus.yml the Operator wrote
+```
+
+Prometheus → **Status → Targets** lists every built-in scrape; **Alerts** every default rule. Grafana → folder **General** has the built-in dashboards.
+
+---
+
+## Part C — Who owns which alert
+
+### C1. Who does what (the standard)
+
+| Platform team | App team (in its own namespace) |
+| --- | --- |
+| **Layer 1:** EKS, node group, ALB, certificates (ACM), DNS | Deployments / StatefulSets **with their exporter sidecars** |
+| Namespaces with the `team` label (+ quotas, RBAC) on request: the app team asks, the platform creates | `ServiceMonitor` per Service (label `release: kps`, port name `metrics`) |
+| kps install and values (B4): retention, storage, intervals, remote write | `ScrapeConfig` for its probes (blackbox modules are the platform's; *which URL* is the team's) and targets outside the cluster |
+| Shared exporters: blackbox, kube-state-metrics, node-exporter | `PrometheusRule`: app alerts, every alert with `team: <name>` |
+| kps default rules + the generic `pod-health` rules (CrashLoop, OOM…) for **all** namespaces | `AlertmanagerConfig` + Secret: its own Slack channel and e-mail |
+| Root Alertmanager routing, inhibit rules, `#platform-alerts` | Its dashboards (ConfigMaps labelled `grafana_dashboard: "1"`) |
+| Grafana + platform dashboards (Pod health, Node USE) | |
+
+The platform provides the **machine** (the stack, the generic rules, the root routing). The app team provides **its inputs** (what to scrape, what "broken" means for its app, where to send its alerts). The Operator joins them. (Other model, also common: app teams create their own namespaces, and a policy such as Kyverno rejects any namespace without `team`. In the lab, `NamespaceWithoutOwner` plays that role.)
+
+### C2. The rules
 
 1. **The alert goes to the team that can fix it.** Writing a rule and receiving its alert are separate jobs.
 2. **Cause alerts go to the owner of the cause; symptom alerts always go to the app team.** If a node dies and the expense backend goes down, the platform is paged for the node, and the expense team is still told its users are affected. It is never paged for the node itself.
@@ -127,7 +268,7 @@ amtool config routes test --config.file=/tmp/am.yaml alertname=KubePersistentVol
 
 Analogy for class: an apartment building. The association (platform) owns the building, the lifts, the water and the watchman. Each flat owner (app team) owns what happens inside the flat. The watchman sees smoke from flat 302 and calls the owner of 302. If the whole building loses water, he calls the association **and** puts a notice on the board, so every flat knows. `#platform-alerts` is that notice board.
 
-### B2. The two channels
+### C3. The two channels
 
 | Channel | Owner | Gets | Our team's job there |
 | --- | --- | --- | --- |
@@ -136,7 +277,7 @@ Analogy for class: an apartment building. The association (platform) owns the bu
 
 Titles show the routing: `[FIRING] [expense] PodCrashLooping`, `[FIRING] [platform] NamespaceWithoutOwner`, `[INCIDENT] [FIRING] NodeNotReady`.
 
-### B3. Ownership matrix
+### C4. Ownership matrix
 
 **Rule owner** = who writes and maintains the rule. **Receiver** = who is notified.
 
@@ -155,8 +296,6 @@ Titles show the routing: `[FIRING] [expense] PodCrashLooping`, `[FIRING] [platfo
 | `TargetDown` for a target in `monitoring` / `kube-system` | kps built-in | warning | A platform component can't be scraped |
 | Any pod-health alert in `monitoring`, `kube-system` or an **unowned** namespace | `pod-health` | warning | Nobody else can fix it |
 | `Watchdog` | kps built-in | — (sent nowhere) | Always firing on purpose; if it stops, the alert pipeline is dead |
-
-Full kps list: Prometheus → Alerts, groups `kubernetes-resources`, `kubernetes-storage`, `kubernetes-system*`, `node-exporter`, `prometheus`, `alertmanager`, `general.rules`.
 
 **2) Platform writes, expense team receives: the shared middle → `#expense-alerts`**
 
@@ -186,9 +325,9 @@ Written **once** for every namespace (`k8s/platform/rules/pod-health.yaml`). The
 
 These are **never** inhibited by platform alerts: even when the cause is a node, our customers are affected.
 
-### B4. How an alert finds its channel
+### C5. How an alert finds its channel
 
-Alertmanager reads the route tree top to bottom. The Operator puts the expense team's route **first**, with `continue: true` ("deliver, then keep looking"). Then the platform's root routes. The last root route is a **catch-all → platform**: without it, an alert that already matched the team's route would never reach the platform's default receiver (Claude Code found this while testing; Alertmanager only uses the default when **no** route matched).
+Alertmanager reads the route tree top to bottom. The Operator puts the expense team's route **first**, with `continue: true` ("deliver, then keep looking"). Then the platform's root routes. The last root route is a **catch-all → platform**: without it, an alert that already matched the team's route would never reach the platform's default receiver (Alertmanager only uses the default when **no** route matched).
 
 ```text
 1. expense AlertmanagerConfig   matcher namespace="expense"     → #expense-alerts   (continue)
@@ -199,7 +338,7 @@ Alertmanager reads the route tree top to bottom. The Operator puts the expense t
 6. catch-all                                                     → #platform-alerts
 ```
 
-Four examples:
+Examples:
 
 ```text
 PodCrashLooping in expense      labels namespace=expense, team=expense (from the namespace label), node=…
@@ -219,11 +358,11 @@ NodeNotReady                    labels team=platform, node=…
   1 ✘ → 4 ✔ [INCIDENT] #platform-alerts + e-mail. Inhibits Pod*/Container* alerts on that node, in every namespace.
 ```
 
-### B5. Who owns which files
+### C6. Who owns which files
 
 | Platform (`terraform/`, `k8s/platform/`) | Expense team (`k8s/expense/`) |
 | --- | --- |
-| Cluster, node group, ALB, DNS | App YAML (MySQL, backend, frontend) |
+| Cluster, node group, ALB, DNS | App YAML (MySQL, backend, frontend) with sidecars |
 | kps + blackbox values, root Alertmanager config, `#platform-alerts` | ServiceMonitors, ScrapeConfigs (our URL) |
 | `pod-health` rules (`ownership`, `pod_health`, `platform` groups) | `expense-rules` |
 | Namespaces and their `team` labels | `AlertmanagerConfig` + Secret `alerting-secrets` (our channel, our e-mail) |
@@ -231,18 +370,18 @@ NodeNotReady                    labels team=platform, node=…
 
 In a real company these are separate repos with separate access: an app team can create ServiceMonitor / PrometheusRule / AlertmanagerConfig **only in its own namespace** (RBAC). In the lab they are folders of one repo, applied by one `terraform apply`.
 
-### B6. When team #21 joins
+### C7. When team #21 joins
 
-1. The platform creates their namespace with label `team: <name>`.
+1. The team asks; the platform creates their namespace with label `team: <name>`.
 2. In their namespace: a Secret with their Slack webhook (and SMTP password) + an `AlertmanagerConfig` with their channel and e-mail (copy ours), label `release: kps`.
-3. Their ServiceMonitors and PrometheusRules, label `release: kps`, every alert with `team: <name>`.
+3. Their workloads with exporter sidecars, ServiceMonitors and PrometheusRules (label `release: kps`, every alert with `team: <name>`).
 4. CrashLoop, OOM, ImagePull… already work for them: the platform wrote those once.
 
 Skip step 2 and their alerts are dropped (route 3 sends `team=<name>` nowhere, expecting their config). Step 2 comes before step 3.
 
 ---
 
-## Part C — Drills
+## Part D — Drills
 
 Keep open: **Grafana Pod health** (namespace = expense, then All), **Prometheus → Alerts** (Inactive → Pending → Firing), **#expense-alerts** and **#platform-alerts** side by side. In a second SSH session: `kubectl -n expense get pods -w`.
 
@@ -250,7 +389,7 @@ For each drill: apply → find it on the dashboard → watch Pending → Firing 
 
 Drills 02–05, 11 and 12 are **bare Pods** (no Deployment), so they raise only their own alert, not also `DeploymentReplicasMismatch`. Drills 01, 06, 10 and 13 are Deployments, and `drills/README.md` lists the extra alert each one causes. Pod names: `kubectl -n expense get pods -l drill=true`.
 
-### C1. App-team drills (expect `#expense-alerts`, nothing in `#platform-alerts`)
+### D1. App-team drills (expect `#expense-alerts`, nothing in `#platform-alerts`)
 
 | # | Break | Undo | Alert | ≈ fires | Find the cause |
 | --- | --- | --- | --- | --- | --- |
@@ -269,7 +408,7 @@ Drills 02–05, 11 and 12 are **bare Pods** (no Deployment), so they raise only 
 
 Timings are estimates until the first live run: correct them in `drills/README.md` and here.
 
-### C2. Ownership drills
+### D2. Ownership drills
 
 | # | Break | Expect in | Must NOT appear in | ≈ fires |
 | --- | --- | --- | --- | --- |
@@ -281,7 +420,7 @@ Drill 15, find the right node first: `kubectl -n expense get pod mysql-0 -o wide
 
 Cleanup: `kubectl -n expense delete deploy,job,pod,pvc -l drill=true; kubectl delete namespace sandbox-a sandbox-b --ignore-not-found`.
 
-### C3. Questions for the class
+### D3. Questions for the class
 
 - **Drill 1 vs 13:** same rule, same failure, different channel. Who wrote the rule? Who was paged? Why?
 - **Drill 1 vs 2:** why did drill 1 also raise `DeploymentReplicasMismatch` and drill 2 didn't? (A bare Pod has no desired replica count.)
@@ -297,7 +436,7 @@ Cleanup: `kubectl -n expense delete deploy,job,pod,pvc -l drill=true; kubectl de
 
 ---
 
-## Part D — Day to day
+## Part E — Day to day
 
 | You want to… | Edit | Then |
 | --- | --- | --- |
@@ -305,9 +444,11 @@ Cleanup: `kubectl -n expense delete deploy,job,pod,pvc -l drill=true; kubectl de
 | Add or change an app alert | `k8s/expense/monitoring/rules/expense-rules.yaml` (keep `team: expense`) | promtool check, `terraform apply` |
 | Change a pod-health rule (platform) | `k8s/platform/rules/pod-health.yaml` | promtool test, `terraform apply` |
 | Change our Slack channel / e-mail | tfvars (`slack_webhook_expense`, `alert_email_expense`) | `terraform apply` |
-| Change platform routing / inhibit rules | `k8s/platform/kps-values.yaml.tftpl` | `terraform apply`, then re-run the A4 route tests |
+| Change kps settings, platform routing / inhibit rules | `k8s/platform/kps-values.yaml.tftpl` | `terraform apply`, then re-run the A4 route tests |
 | Add a dashboard | export JSON → `k8s/<owner>/dashboards/<name>.json` | `terraform apply` |
 | See what someone changed by hand | — | `terraform plan` (drift) |
+
+Check before apply (workstation, after `git pull`): `scripts/check.sh` (promtool + amtool + route tests) if it's in the repo; otherwise the promtool / amtool commands in the repo README.
 
 Load test (optional). k6 talks to the frontend Service inside the cluster over plain HTTP; the backend's session cookie is always `Secure`, so the script puts the cookie into k6's jar itself (otherwise every call after signup gets 401):
 
@@ -317,7 +458,7 @@ kubectl apply -f k8s/expense/loadtest/k6-steady.yaml
 kubectl -n expense logs -f job/k6-steady
 ```
 
-## Part E — End of class (laptop)
+## Part F — End of class (laptop)
 
 ```bash
 terraform destroy
@@ -330,12 +471,14 @@ Next class: `terraform apply`. Nothing else.
 
 | Error | Cause | Fix |
 | --- | --- | --- |
+| `git push`: "Push cannot contain secrets" (Slack webhook) | `terraform.tfvars` committed, or a real-looking URL in `terraform.tfvars.example` | A0: untrack tfvars, placeholders in the example, `git commit --amend`, push again. Never "allow secret" |
 | `apply`: target group / DNS record already exists | v1.2 stack still running | Destroy v1.2 (A1) |
 | Apply hangs on `helm_release.kps` | Pod Pending (resources) or PVC | `kubectl -n monitoring get pods,pvc`; `describe` |
-| `no matches for kind "ServiceMonitor"` / `"AlertmanagerConfig"` | Terraform order wrong | Report to Claude Code: monitoring objects must depend on kps |
+| `no matches for kind "ServiceMonitor"` / `"AlertmanagerConfig"` | Terraform order wrong (CRDs not there yet) | Report to Claude Code: monitoring objects must depend on kps |
 | `terraform plan` after apply shows changes | Something drifts on its own | Bring the plan output; don't ignore it |
 | Alert fires, nothing in `#expense-alerts` | AlertmanagerConfig not picked up, or missing `team` / `namespace` label | A4 route tests; Alertmanager → Status: is there a `namespace="expense"` route? Check the alert's labels in Prometheus → Alerts |
-| An expense alert shows up in `#platform-alerts` too | It has no `team: expense` label, so route 3 doesn't stop it | Add `team: expense` to the rule; check enforcement (B4) |
+| An expense alert shows up in `#platform-alerts` too | It has no `team: expense` label, so route 3 doesn't stop it | Add `team: expense` to the rule; check enforcement (C5) |
+| ServiceMonitor applied, no target | `release: kps` label missing, port name not `metrics`, selector doesn't match the Service | Chain: Prometheus object → ServiceMonitor → Service → EndpointSlice |
 | Pod-health alerts have no `namespace` / everything is `namespace="monitoring"` | Namespace enforcement hit kps's own monitors | `excludedFromEnforcement` not applied: report to Claude Code |
 | `MySQLDown` right after apply | Exporter user not created at init | `kubectl -n expense logs mysql-0 -c mysql \| grep -i exporter`; the init script runs only on an empty volume |
 | Backend `CrashLoopBackOff`: `JWT_SECRET must be at least 32 characters` | Lab secret too short | Fix `k8s/expense/app/secrets.yaml`, `terraform apply`, `kubectl -n expense rollout restart deploy/backend` |
