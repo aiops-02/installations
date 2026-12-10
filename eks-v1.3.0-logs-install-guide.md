@@ -4,7 +4,7 @@
 
 Last session we monitored the cluster with **metrics** (Prometheus) and routed **alerts** by owner. This session adds **logs**: every container's output, searchable in Grafana, kept for 7 days in S3, with log-based alerts going to the same Slack channels. We don't stop at the picture: for every step we look at the real thing on the cluster (the files on the node, the line formats, the watch connection, the batches, the chunks in S3, the limits), and we break things on purpose to see the alerts in Slack.
 
-Repo: the course repo, updated with logging: **https://github.com/aiops-02/expense-infra-eks-v1.2.git**
+Repo: the course repo, updated with logging: **https://github.com/aiops-02/expense-infra-eks-v1.3.git**
 
 **How the drills work:** `drills/logs/` has nine drills. **Only L4 is a YAML** you `kubectl apply`. L1–L3 and L5–L9 are **`.md` files with steps**: read them with `cat drills/logs/L6-mysql-down-logs.md`, or follow the commands in this guide (the same commands). Three drills send alerts to Slack: **L6** (`#expense-alerts`), **L4** and **L7** (`#platform-alerts`).
 
@@ -47,7 +47,7 @@ Prometheus **pulls** numbers from targets. Logs are **pushed**: the agent next t
 Same as last session: clone, fill `terraform/terraform.tfvars` (no new variables), apply.
 
 ```bash
-git clone https://github.com/aiops-02/expense-infra-eks-v1.2.git && cd expense-infra-eks-v1.2/terraform
+git clone https://github.com/aiops-02/expense-infra-eks-v1.3.git && cd expense-infra-eks-v1.3/terraform
 cp terraform.tfvars.example terraform.tfvars     # domain, admin, 2 Slack webhooks, Gmail app password, repo_url
 terraform init
 terraform apply                                  # ≈ 30 min
@@ -74,7 +74,7 @@ New in this apply:
 
 ```bash
 ssh ec2-user@<workstation_public_ip>
-git clone https://github.com/aiops-02/expense-infra-eks-v1.2.git && cd expense-infra-eks-v1.2
+git clone https://github.com/aiops-02/expense-infra-eks-v1.3.git && cd expense-infra-eks-v1.3
 source /etc/profile.d/expense.sh                                       # sets $DOMAIN, used by the drills
 echo $DOMAIN
 
@@ -995,7 +995,7 @@ Then `terraform plan` (laptop) should say **No changes**.
 kubectl delete targetgroupbindings --all -A --timeout=120s
 kubectl get targetgroupbindings -A                      # must be empty
 # laptop
-cd expense-infra-eks-v1.2/terraform && terraform destroy
+cd expense-infra-eks-v1.3/terraform && terraform destroy
 aws ec2 describe-volumes --filters Name=status,Values=available --query 'Volumes[].VolumeId'   # empty
 aws s3 ls | grep loki                                                                            # gone
 ```
