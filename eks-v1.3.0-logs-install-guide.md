@@ -1,10 +1,12 @@
-# EKS logs with Alloy and Loki — install and how it really works (session guide)
+# EKS logs with Alloy and Loki: install and how it really works (session guide)
 
 2026-12-10 · Sivakumar Reddy
 
-Last session we monitored the cluster with **metrics** (Prometheus) and routed **alerts** by owner. This session adds **logs**: every container's output, searchable in Grafana, kept for 7 days in S3, with log-based alerts going to the same channels. We don't stop at the picture: for every step we look at the real thing on the cluster (the files on the node, the line formats, the watch connection, the batches, the chunks in S3, the limits).
+Last session we monitored the cluster with **metrics** (Prometheus) and routed **alerts** by owner. This session adds **logs**: every container's output, searchable in Grafana, kept for 7 days in S3, with log-based alerts going to the same Slack channels. We don't stop at the picture: for every step we look at the real thing on the cluster (the files on the node, the line formats, the watch connection, the batches, the chunks in S3, the limits), and we break things on purpose to see the alerts in Slack.
 
 Repo: the course repo, updated with logging: **https://github.com/aiops-02/expense-infra-eks-v1.2.git**
+
+**How the drills work:** `drills/logs/` has nine drills. **Only L4 is a YAML** you `kubectl apply`. L1–L3 and L5–L9 are **`.md` files with steps**: read them with `cat drills/logs/L6-mysql-down-logs.md`, or follow the commands in this guide (the same commands). Three drills send alerts to Slack: **L6** (`#expense-alerts`), **L4** and **L7** (`#platform-alerts`).
 
 ---
 
@@ -38,7 +40,7 @@ Prometheus **pulls** numbers from targets. Logs are **pushed**: the agent next t
 
 ---
 
-## Part A — Install
+## Part A: Install
 
 ### A1. Apply (laptop)
 
@@ -52,6 +54,8 @@ terraform apply                                  # ≈ 30 min
 terraform plan                                   # must say "No changes"
 terraform output                                 # URLs, workstation IP, Grafana login, loki_bucket
 ```
+
+`terraform.tfvars` holds the Slack webhooks and the Gmail app password: it is in `.gitignore`, never commit it.
 
 New in this apply:
 
@@ -71,6 +75,8 @@ New in this apply:
 ```bash
 ssh ec2-user@<workstation_public_ip>
 git clone https://github.com/aiops-02/expense-infra-eks-v1.2.git && cd expense-infra-eks-v1.2
+source /etc/profile.d/expense.sh                                       # sets $DOMAIN, used by the drills
+echo $DOMAIN
 
 kubectl -n monitoring get pods -l app.kubernetes.io/name=loki          # loki-0 Running
 kubectl -n monitoring get ds,pods -l app.kubernetes.io/name=alloy      # DESIRED = READY = number of nodes
@@ -86,9 +92,29 @@ Grafana → **Explore** → datasource **Loki** → `{namespace="expense"}` → 
 
 Grafana → folder **Platform** → **Platform / Logging pipeline**; folder **Expense App** → **Expense / Logs**.
 
+Check the log alerts are loaded (the ruler only evaluates rules it has):
+
+```bash
+kubectl -n monitoring port-forward svc/loki 3100 >/dev/null &
+curl -s localhost:3100/loki/api/v1/rules | grep -E 'alert:'      # BackendErrorLogsHigh, BackendCannotReachMySQL, FrontendServing5xx
+kill %1
+```
+
+### A3. Before the drills: what to keep open
+
+| Window | Where |
+| --- | --- |
+| Slack | `#expense-alerts` and `#platform-alerts`, side by side |
+| Grafana | **Explore → Loki**, and **Expense / Logs** |
+| Prometheus | `https://prometheus.<domain>/alerts`: Inactive → Pending → Firing |
+| Alertmanager | `https://alertmanager.<domain>`: every firing alert (metric or log) with its labels |
+| Terminals | two SSH sessions to the workstation, both with `source /etc/profile.d/expense.sh` |
+
+**Time until Slack** = the rule's own window + `for:` + Alertmanager `group_wait` (30 s). Typically **1–4 minutes**. Resolved messages come a few minutes after the undo.
+
 ---
 
-## Part B — Where logs come from: files on the node
+## Part B: Where logs come from: files on the node
 
 **Question: "Is there one file per pod? 100 pods = 100 files?"** One file **per container**. A pod with a sidecar has two. The kubelet writes everything a container prints to stdout/stderr here:
 
@@ -101,7 +127,7 @@ Grafana → folder **Platform** → **Platform / Logging pipeline**; folder **Ex
 
 - **The number is the restart count:** after the container restarts, the kubelet writes `1.log`, then `2.log`. It keeps the previous one, which is where `kubectl logs --previous` reads from.
 - **Rotation:** when a file reaches the kubelet's size limit (10 MiB by default) it is rotated and a new one starts; only a few old files are kept.
-- **Format on disk:** each line is `2026-12-10T10:01:02.123Z stdout F {"level":"info",…}`: time, stream (stdout/stderr), a flag, then the app's own line.
+- **Format on disk:** each line is `2026-12-10T10:01:02.123Z stdout F {"level":"info",…}`: time, stream (stdout/stderr), a flag (`F` full line, `P` partial), then the app's own line.
 
 **Question: "Container restart: does Kubernetes restart the same pod? Does the UID stay?"**
 
@@ -117,21 +143,45 @@ Grafana → folder **Platform** → **Platform / Logging pipeline**; folder **Ex
 
 CrashLoopBackOff = the first column repeating, with growing waits (10s, 20s, 40s… 5 min).
 
-**Hands-on (drill L2): look at the files yourself**
+### Drill L2: look at the files yourself (`drills/logs/L2-files-on-node.md`)
 
 ```bash
 NODE=$(kubectl -n expense get pod -l app.kubernetes.io/name=frontend -o jsonpath='{.items[0].spec.nodeName}')
 kubectl debug node/$NODE -it --image=busybox:1.36             # a shell on the node; its disk is under /host
-ls /host/var/log/pods/ | grep expense
-ls /host/var/log/pods/expense_frontend-*/                     # frontend  nginx-exporter → 2 containers, 2 folders
-tail -3 /host/var/log/pods/expense_frontend-*/frontend/0.log  # the on-disk format, with nginx's JSON inside
 ```
 
-Second terminal: `kubectl apply -f drills/01-crashloop.yaml`, wait 2 minutes, then on the node: `ls /host/var/log/pods/expense_drill-01-*/*/` shows `0.log 1.log 2.log…` and `kubectl -n expense get pod -l drill=true -o jsonpath='{.items[0].metadata.uid}'` matches the folder name. Clean up: `kubectl delete -f drills/01-crashloop.yaml`, `exit` the debug shell, `kubectl get pods -A | grep node-debugger` and delete that pod.
+Inside the debug shell:
+
+```sh
+ls /host/var/log/pods/ | grep '^expense_'                     # <namespace>_<pod>_<UID>: one folder per pod
+ls /host/var/log/pods/expense_frontend-*/                     # frontend  nginx-exporter → 2 containers, 2 folders
+ls -l /host/var/log/pods/expense_frontend-*/frontend/         # 0.log: one file per container start
+tail -3 /host/var/log/pods/expense_frontend-*/frontend/0.log  # <time> stdout F {"time":…,"status":200,…}
+exit
+```
+
+Now a restart: one file per start.
+
+```bash
+kubectl apply -f drills/01-crashloop.yaml
+sleep 90
+NODE=$(kubectl -n expense get pod -l app.kubernetes.io/name=drill-01-crashloop -o jsonpath='{.items[0].spec.nodeName}')
+kubectl debug node/$NODE -it --image=busybox:1.36 -- sh -c 'ls -l /host/var/log/pods/expense_drill-01-crashloop-*/app/'
+# 0.log 1.log 2.log …
+```
+
+Explore: `{namespace="expense", container="app"} |= "FATAL"` shows the output of **every** start, even of files the kubelet already deleted.
+
+Undo:
+
+```bash
+kubectl delete -f drills/01-crashloop.yaml
+kubectl -n default get pods -o name | grep node-debugger | xargs -r kubectl -n default delete
+```
 
 ---
 
-## Part B2 — What is inside each line: log formats
+## Part B2: What is inside each line: log formats
 
 **Question: "Do we need structured logs to query?"** Not strictly: Loki stores any text and you can always search text. But **structured logs give you fields instead of guesses**.
 
@@ -141,7 +191,7 @@ Second terminal: `kubectl apply -f drills/01-crashloop.yaml`, wait 2 minutes, th
 | logfmt | `status=502 uri=/api/expenses` | `\| logfmt \| status >= 500` |
 | **Plain text** | `10.0.1.5 - - [10/Dec/2026:10:01:02 +0000] "GET /api/x HTTP/1.1" 502 157 …` | text filters only (`\|= " 502 "`), or describe the layout with `\| pattern` |
 
-With plain text, `|= "502"` also matches a line whose **size** or **URL** contains 502. `| json | status >= 500` can't make that mistake.
+With plain text, `|= "502"` also matches a line whose **size**, **id** or **URL** contains 502. `| json | status >= 500` can't make that mistake.
 
 ### Our four sources, three real-world cases
 
@@ -207,6 +257,7 @@ Read it line by line:
 - `if=$loggable`: the probe lines are **never written** (drop at the source).
 - `access_log off` on the stub_status server: the exporter's scrapes are never written either.
 - `request_id`: nginx creates one per request and forwards it to the backend as `X-Request-ID`; the backend logs the same id (next section).
+- The blackbox exporter's checks (user agent `Blackbox Exporter/…`) **are** logged on purpose: they are synthetic users and go through the whole path. (Drop them too with one more `map` line, `~*Blackbox-Exporter 0;`, if they are too noisy for you.)
 
 **How the change reaches the running pods.** The ConfigMap is mounted with **`subPath`** (it replaces one file, `default.conf`, and keeps the rest of the folder). A subPath mount **never updates** in a running pod: a reload would still read the old file. The Deployment carries a `config-hash` annotation: Terraform puts a hash of the config there, a new config = a new hash = a new pod template = a normal **rolling update** (2 replicas + PDB: no downtime). No manual restart.
 
@@ -265,15 +316,37 @@ nginx's **error log** can't be JSON (nginx doesn't support it) and goes to stder
 
 ```logql
 {namespace="expense", container="mysql"}
-  | pattern `<ts> <thread> [<severity>] [<code>] [<subsystem>] <msg>`
-  | severity="ERROR"
+  | pattern "<ts> <thread> [<prio>] [<code>] [<subsystem>] <msg>"
+  | prio != "Note"
 ```
 
-**Hands-on (drill L8): plain text vs JSON.** In Explore, ask "which requests failed with 502?" both ways: `{container="frontend"} |= "502"` (text: also catches sizes and URLs containing 502) vs `{container="frontend"} | json | __error__="" | status = 502` (exact).
+A healthy MySQL writes almost nothing after start-up: an empty result for `prio="ERROR"` is good news. Widen the time range to see the start-up lines.
+
+### Drill L8: plain text vs JSON (`drills/logs/L8-formats.md`)
+
+Make one real 502 and one decoy (a 200 whose user agent contains " 502 "):
+
+```bash
+kubectl -n expense scale deploy/backend --replicas=0           # /api/ → 502 from nginx
+sleep 20; curl -s -o /dev/null -w '%{http_code}\n' "https://expense.$DOMAIN/api/categories"
+kubectl -n expense scale deploy/backend --replicas=2
+curl -s -o /dev/null -w '%{http_code}\n' -A 'monitor 502 check' "https://expense.$DOMAIN/"
+```
+
+Explore, last 15 minutes:
+
+| Query | Finds | Why |
+| --- | --- | --- |
+| `{namespace="expense", container="frontend"} \|= " 502 "` | only the **decoy** (a 200!) | in JSON it is `"status":502,`: no spaces around it |
+| `{namespace="expense", container="frontend"} \|= "502"` | the 502, the decoy, and 200s whose `request_id` or size contains `502` | text search doesn't know which field it matched |
+| `{namespace="expense", container="frontend"} \| json \| status >= 500` | exactly the real 5xx | `status` is a number |
+| `{namespace="expense", container="frontend"} \| json \| __error__ != ""` | nginx's plain-text error lines (`connect() failed … upstream`) | two formats in one stream |
+
+Undo: nothing (the backend is already back to 2).
 
 ---
 
-## Part C — How Alloy knows which pod a file belongs to: list + watch
+## Part C: How Alloy knows which pod a file belongs to: list + watch
 
 Alloy doesn't find files and then ask about them. It works the other way round:
 
@@ -307,37 +380,57 @@ Two consequences:
 - **Each Alloy watches only its own node** (`fieldSelector=spec.nodeName=…` in our `config.alloy`). 100 nodes = 100 small watches, each with its own ~30–110 pods, not 100 copies of the whole cluster.
 - **API server load grows with pod changes, not with log volume.** 10 lines/s or 10,000 lines/s: the same zero calls.
 
-So: new pod → an `ADDED` event arrives → Alloy builds the path and starts reading. Deleted pod → `DELETED` → Alloy reads the last lines and stops. Alloy is **told**, it doesn't ask per pod or per line.
-
 The same mechanism runs every controller in Kubernetes: the Prometheus Operator, the load balancer controller, kube-state-metrics, and `kubectl get pods -w`.
 
-**Hands-on (drill L1): watch the watch**
+### Drill L1: watch the watch (`drills/logs/L1-watch.md`)
+
+Terminal 1, a local, already-authenticated door to the API server:
 
 ```bash
-# terminal 1: a local, already-authenticated door to the API server
 kubectl proxy --port=8001
-
-# terminal 2: open a watch, leave it running (-N = print each piece as it arrives)
-curl -sN 'http://127.0.0.1:8001/api/v1/namespaces/expense/pods?watch=1' \
-  | jq -c '{type, pod: .object.metadata.name, phase: .object.status.phase}'
-#   first: one ADDED per existing pod (the "list" part) … then silence
-
-# terminal 3: cause a change
-kubectl -n expense delete pod -l app.kubernetes.io/name=backend --wait=false
-#   terminal 2, instantly:
-#   {"type":"MODIFIED","pod":"backend-…-abcde","phase":"Running"}    ← being terminated
-#   {"type":"DELETED", "pod":"backend-…-abcde",…}
-#   {"type":"ADDED",   "pod":"backend-…-xyz12","phase":"Pending"}    ← the replacement
-#   {"type":"MODIFIED","pod":"backend-…-xyz12","phase":"Running"}
 ```
 
-- `curl -svN '…?watch=1' 2>&1 | head -20` once: the headers show `Transfer-Encoding: chunked` and the command never returns.
-- `kubectl get pods -n expense -w -v=8`: kubectl prints the request it sends, with `watch=true`.
-- **Platform / Logging pipeline** → row *Kubernetes watch*: Alloy's discovery updates move only when pods are created or deleted.
+Terminal 2, open a watch on the backend pods and leave it (`-N` = print each piece as it arrives):
+
+```bash
+curl -sN 'http://127.0.0.1:8001/api/v1/namespaces/expense/pods?watch=1&labelSelector=app.kubernetes.io/name=backend' |
+  jq -c '{type, pod: .object.metadata.name, phase: .object.status.phase, ready: ([.object.status.conditions[]? | select(.type == "Ready") | .status][0]), rv: .object.metadata.resourceVersion}'
+```
+
+First one `ADDED` per existing pod (the "list" part), then **nothing**. Terminal 3, replace one backend pod:
+
+```bash
+kubectl -n expense delete pod "$(kubectl -n expense get pod -l app.kubernetes.io/name=backend -o name | head -1 | cut -d/ -f2)"
+```
+
+| Expect in terminal 2 | When |
+| --- | --- |
+| `MODIFIED` for the old pod (ready False), more as it shuts down, then `DELETED` | immediately |
+| `ADDED` for the new pod (Pending), `MODIFIED` as it gets a node, an IP, starts, becomes ready | within seconds |
+| silence again | as long as nothing changes |
+
+Each event carries a new `rv` (`resourceVersion`): a reconnecting client says "continue after rv X" and misses nothing.
+
+Now Alloy's own filter, one node:
+
+```bash
+NODE=$(kubectl -n expense get pod -l app.kubernetes.io/name=backend -o jsonpath='{.items[0].spec.nodeName}')
+curl -sN "http://127.0.0.1:8001/api/v1/pods?watch=1&fieldSelector=spec.nodeName=$NODE" | jq -c '{type, ns: .object.metadata.namespace, pod: .object.metadata.name}'
+```
+
+Every pod of that node, all namespaces, nothing from the other nodes.
+
+Two ways to see that the response never ends:
+- `curl -svN '…?watch=1' 2>&1 | head -20`: `-v` prints the headers, among them `Transfer-Encoding: chunked`; the command keeps running.
+- `kubectl -n expense get pods -w -v=8`: `-v=8` makes kubectl print the request it sends, with `watch=true`.
+
+Grafana → **Platform / Logging pipeline** → *Kubernetes watch*: Alloy's discovery updates move only when pods are created or deleted.
+
+Undo: Ctrl-C in terminals 1 and 2.
 
 ---
 
-## Part D — From file to stream: labels, processing, batches
+## Part D: From file to stream: labels, processing, batches
 
 Open `k8s/platform/alloy/config.alloy` in the repo. It has five blocks; each answers one question.
 
@@ -389,14 +482,39 @@ Lines that aren't JSON (MySQL, nginx's error log) pass `stage.json` untouched: i
 
 Two places to drop noise:
 
-| Where | Who | Example | Cost |
-| --- | --- | --- | --- |
-| **At the source** | app team | nginx `if=$loggable`, `access_log off`; backend doesn't log probes or `/metrics` | cheapest: the line is never written |
-| **In the pipeline** | platform | Alloy `stage.drop` | the line is written and read, but never leaves the node; counted by reason |
+| Where | Who | Example | Cost | Visible where |
+| --- | --- | --- | --- | --- |
+| **At the source** | app team | nginx `if=$loggable`, `access_log off`; backend doesn't log probes or `/metrics` | cheapest: the line is never written | in **neither** `kubectl logs` nor Loki |
+| **In the pipeline** | platform | Alloy `stage.drop` | written to disk, read, then thrown away | in `kubectl logs`, **not** in Loki, **counted** by reason |
 
 Other common stages (not needed in our lab): mask secrets (`stage.replace`), fix timestamps, glue multi-line stack traces together (`stage.multiline`), sample very chatty logs.
 
-To add a drop rule later: add a `stage.drop` with its own `drop_counter_reason`, `terraform apply`, check the dropped counter on the Logging pipeline dashboard.
+### Drill L5: drop at the source vs in the pipeline (`drills/logs/L5-drop-rules.md`)
+
+1. At the source: the frontend never writes its probes (kubelet every 10 s, ALB every 15 s).
+
+```bash
+kubectl -n expense logs deploy/frontend -c frontend --since=2m | grep -cE 'kube-probe|ELB-HealthChecker'
+# 0
+```
+
+2. In the pipeline: a pod that **does** write a probe-like line and a real line every second.
+
+```bash
+kubectl -n expense run drill-l5-probe-noise --image=busybox:1.36 --restart=Never \
+  --labels=drill=true,app.kubernetes.io/name=drill-l5-probe-noise -- \
+  sh -c 'i=0; while true; do i=$((i+1)); echo "10.20.1.9 - - \"GET /api/health/ready HTTP/1.1\" 200 2 \"-\" \"kube-probe/1.37\""; echo "real work item $i"; sleep 1; done'
+```
+
+| Expect | Where |
+| --- | --- |
+| both kinds of lines | `kubectl -n expense logs drill-l5-probe-noise --tail=4` |
+| only `real work item N` | Explore: `{namespace="expense", pod="drill-l5-probe-noise"}` |
+| about 1 line/s, reason `health_checks`, on the pod's node | **Platform / Logging pipeline** → Alloy → *Lines dropped/s by reason* |
+
+Undo: `kubectl -n expense delete pod drill-l5-probe-noise`
+
+Question for the class: who should own the drop of the frontend's probes? The app team: it is their log format, and the cheapest drop is the line never written. The platform's `stage.drop` is a safety net for apps that can't be changed.
 
 ### D3. Batch and compression
 
@@ -419,10 +537,10 @@ loki.write "default" {
 
 You can't open a batch, but you can watch the flow:
 
-- **Alloy UI**: `kubectl -n monitoring port-forward ds/alloy 12345:12345` → `http://localhost:12345`. The graph shows our five components and what connects to what. Click `loki.process.pods` → **Live debugging**: lines passing through in real time, before and after processing.
-- **Alloy's own metrics** (dashboard **Platform / Logging pipeline**, row *Alloy*): lines read/s, **dropped/s by reason** (`health_checks`, `debug_level`), bytes sent/s, send failures.
+- **Alloy UI**: `kubectl -n monitoring port-forward ds/alloy 12345:12345` → `http://localhost:12345`. The graph shows our five components and what connects to what. Click `loki.process.pods` → **Live debugging**: lines passing through in real time.
+- **Alloy's own metrics** (**Platform / Logging pipeline**, row *Alloy*): lines read/s, **dropped/s by reason** (`health_checks`, `debug_level`), bytes sent/s, send failures.
 
-If Loki is slow or down, Alloy doesn't lose logs immediately: it remembers **how far it has read in each file** and retries. It loses lines only if the kubelet rotates and deletes a file before Alloy could read it.
+If Loki is slow or down, Alloy doesn't lose logs immediately: it remembers **how far it has read in each file** and retries (about 8 minutes). It loses lines if it gives up, or if the kubelet deletes a file before Alloy could read it.
 
 ### D4. Labels vs structured metadata vs fields
 
@@ -437,29 +555,18 @@ Three places for information:
 | Where | What | How you filter |
 | --- | --- | --- |
 | **Labels** (the index) | where it came from: `namespace, pod, container, app, node, team` | `{container="backend"}` (fast) |
-| **Structured metadata** | a few values stored next to each line, not part of the stream: `level` | `\| level=~"error\|fatal"`: no parsing needed |
+| **Structured metadata** | a few values stored next to each line, not part of the stream: `level`, `stream` (stdout/stderr) | `\| level="error"`: no parsing needed |
 | **Inside the line** | everything else: `route, err_code, request_id, status, responseTime`… | `\| json \| err_code="ENOTFOUND"` (parsed when you query) |
 
-**One surprise you will see:** after `| json`, the line's own `level` field shows up as **`level_extracted`**. Loki already has a `level` (the structured metadata Alloy attached), so the copy parsed from the JSON gets renamed. Use `| level=...` **without** `| json` (reads the metadata, fast), and don't expect two `level`s after `| json`.
+**One surprise you will see:** after `| json`, the line's own `level` field shows up as **`level_extracted`**. Loki already has a `level` (the structured metadata Alloy attached), so the copy parsed from the JSON gets renamed. Use `| level=...` **without** `| json` (reads the metadata, fast).
 
 Rule: **labels = where it came from** (few values). **Everything else stays in the line.**
 
-**Hands-on (drill L5): drop at the source and in the pipeline**
-
-```bash
-kubectl -n expense logs deploy/backend --tail=200 | grep -c '/api/health'           # 0: the backend never logs probes
-kubectl -n expense logs deploy/frontend -c frontend --tail=200 | grep -c kube-probe  # 0: nginx never writes them
-kubectl apply -f drills/logs/L5-noisy-probes.yaml                                    # a small pod that prints fake probe lines
-kubectl -n expense logs -l drill=true --tail=5                                       # its probe lines on disk
-```
-
-Grafana → Explore → `{namespace="expense", pod=~"drill-l5.*"} |= "/api/health"` → **no lines** (Alloy dropped them). Dashboard **Platform / Logging pipeline** → *Alloy dropped/s by reason* → `health_checks` keeps rising. Teaching point: **the pipeline drop rule exists for apps you can't fix at the source.** Undo: `kubectl delete -f drills/logs/L5-noisy-probes.yaml`.
-
 ---
 
-## Part E — Inside Loki: memory, chunks, S3, retention
+## Part E: Inside Loki: memory, chunks, S3, retention
 
-**Question: "After a pod is replaced, Loki still has its logs. How long? Is it keeping them in memory? Doesn't it delete them after they streamed?"** Memory is only a waiting room. S3 is where logs live.
+**Question: "After a pod is replaced, Loki still has its logs. How long? Is it keeping them in memory?"** Memory is only a waiting room. S3 is where logs live.
 
 ```text
 Alloy pushes a batch
@@ -481,12 +588,9 @@ Alloy pushes a batch
 
 These flush rules are written out in `loki-values.yaml.tftpl` (`chunk_target_size`, `chunk_idle_period`, `max_chunk_age`) so you can read them.
 
-Answers:
-- **In memory?** Only the last minutes to hours, until the chunk is flushed. Then memory is freed.
-- **How long can I query?** For the **retention period**: `retention_period: 168h` = 7 days (the compactor deletes older chunks; the bucket also expires objects after 30 days as a safety net).
+- **In memory?** Only the last minutes to hours, until the chunk is flushed.
+- **How long can I query?** For the **retention period**: `retention_period: 168h` = 7 days (the bucket also expires objects after 30 days as a safety net).
 - **The pod is gone, how?** To Loki a pod is just a **label value**. `{pod="backend-…-abcde"}` works days later: the index still points to its chunks in S3.
-
-One query reads both places: recent lines from memory, older ones from S3.
 
 | | Old logs are on | Gone when |
 | --- | --- | --- |
@@ -494,7 +598,7 @@ One query reads both places: recent lines from memory, older ones from S3.
 | `kubectl logs --previous` | the previous container's file | the pod is replaced |
 | **Loki** | **S3** | retention ends (7 days) |
 
-**Hands-on: see the chunks in S3** (laptop)
+**See the chunks in S3** (laptop):
 
 ```bash
 BUCKET=$(terraform -chdir=terraform output -raw loki_bucket)
@@ -504,20 +608,30 @@ aws s3 ls s3://$BUCKET/ --recursive --summarize | tail -2          # how many, h
 
 Right after the install the bucket may still be empty: chunks are flushed after ~30 min idle or 2 h. That *is* the lesson.
 
-**Hands-on (drill L3): logs outlive pods**
+### Drill L3: logs outlive pods (`drills/logs/L3-pod-replaced.md`)
 
 ```bash
-POD=$(kubectl -n expense get pod -l app.kubernetes.io/name=backend -o jsonpath='{.items[0].metadata.name}')
-kubectl -n expense get pod $POD -o jsonpath='{.metadata.uid}{"\n"}'      # note the UID
-kubectl -n expense delete pod $POD
-kubectl -n expense logs $POD                                             # Error: pods "…" not found
+OLD=$(kubectl -n expense get pod -l app.kubernetes.io/name=backend -o jsonpath='{.items[0].metadata.name}')
+echo $OLD
+kubectl -n expense get pod "$OLD" -o jsonpath='{.metadata.uid}{"\n"}'     # note the UID
+kubectl -n expense logs "$OLD" | jq -c '{level, msg}'
+kubectl -n expense delete pod "$OLD"
+kubectl -n expense logs "$OLD"                                          # Error from server (NotFound)
 ```
 
-Grafana → Explore → `{namespace="expense", pod="<that old name>"} | json | line_format "{{.level_extracted}} {{.msg}}"` → all its lines, still there. The new backend pod has a new name and a new UID.
+Explore: `{namespace="expense", pod="<the old name>"} | json | line_format "{{.msg}}"`
+
+| Expect | Why |
+| --- | --- |
+| its start lines **and** its last ones: `SIGTERM received, shutting down …`, `shutdown complete` | the backend logs its graceful shutdown; Alloy read them before the files were removed |
+| no UID anywhere in the labels | `pod` is the label; the UID was only in the file path |
+| `{namespace="expense", container="backend"}` shows the old and the new pod | same container name, different `pod` label = different streams |
+
+Undo: nothing; the Deployment already replaced the pod.
 
 ---
 
-## Part F — Streams, tenants and limits
+## Part F: Streams, tenants and limits
 
 ### F1. Per stream and per tenant limits
 
@@ -557,28 +671,38 @@ Tenant (one flat)           → who may see it / how much it may send
 | Pattern | Tenant = | When | Downside |
 | --- | --- | --- | --- |
 | **Single tenant + labels** (most common inside one company; **ours**) | the cluster | teams trust each other; ownership by `team` / `namespace` labels | anyone with Loki access can query everything |
-| Per team / business unit | `expense`, `payments`… | customer data, compliance; each team its own budget. A team often owns several namespaces | cluster-wide investigations need multi-tenant queries; one Grafana datasource per tenant |
+| Per team / business unit | `expense`, `payments`… | customer data, compliance; each team its own budget | cluster-wide investigations need multi-tenant queries; one Grafana datasource per tenant |
 | Per environment | `dev`, `prod` | keep noisy dev away from prod limits | no separation between teams in prod |
 | Per namespace | every namespace | hosting platforms where each namespace is a customer | 200 tenants, 200 datasources |
 
-**Tenants are for hard walls** (data separation, budgets); **labels are for organising.** Use the coarsest tenant that meets your security needs. Ours: `auth_enabled: false` → Loki puts everything in one tenant (named `fake`), and the `team` / `namespace` labels say who owns what.
+**Tenants are for hard walls** (data separation, budgets); **labels are for organising.** Ours: `auth_enabled: false` → Loki puts everything in one tenant (named `fake`), and the `team` / `namespace` labels say who owns what.
 
-### F3. Hands-on (drill L4): hit the per-stream limit
+### Drill L4: one noisy stream hits the limit → Slack `#platform-alerts` (`drills/logs/L4-noisy-stream.yaml`)
+
+The only drill you apply. One pod writes ~2.5 MB/s into one stream; Loki allows 1 MB/s per stream.
 
 ```bash
-kubectl apply -f drills/logs/L4-noisy-stream.yaml     # one pod printing ~2–3 MB/s
+kubectl apply -f drills/logs/L4-noisy-stream.yaml
+kubectl -n expense get pod drill-l4-noisy                  # Running
 ```
 
-- **Platform / Logging pipeline** → *Loki discarded/s by reason*: `per_stream_rate_limit` appears.
-- Alloy pod logs on that node: `429` responses.
-- `#platform-alerts`: `[platform] LokiRejectingLogs`. The platform owns limits.
-- Other containers' logs keep flowing: the limit hit **one stream**, not the tenant.
+| ≈ after apply | Expect | Where |
+| --- | --- | --- |
+| 1 min | *Discarded/s by reason*: `per_stream_rate_limit` | **Platform / Logging pipeline** → Loki ingest |
+| 1 min | *Send failures* (HTTP 429, retries) on the pod's node | **Platform / Logging pipeline** → Alloy |
+| 1 min | `drill-l4-noisy` on top | **Expense / Logs** → *Noisiest streams* |
+| **3–4 min** | **`[FIRING] [platform] LokiRejectingLogs`**: reason `per_stream_rate_limit` | **Slack `#platform-alerts`** |
+| ~10 min (if left running) | `AlloyCannotSendLogs`, reason `rate_limited` | Slack `#platform-alerts` |
 
-Undo: `kubectl delete -f drills/logs/L4-noisy-stream.yaml`.
+Nothing in `#expense-alerts`: the pod is in `expense`, but limits are the platform's (`team: platform`).
+
+Explore: `{namespace="expense", container="backend"}` still shows new lines: the limit hit **one stream**, not the tenant.
+
+Undo: `kubectl delete -f drills/logs/L4-noisy-stream.yaml` → `LokiRejectingLogs` resolves in a few minutes.
 
 ---
 
-## Part G — LogQL you should know
+## Part G: LogQL you should know
 
 ```logql
 # selectors and text
@@ -587,7 +711,7 @@ Undo: `kubectl delete -f drills/logs/L4-noisy-stream.yaml`.
 {namespace="expense", container="backend"} |~ "ENOTFOUND|ECONNREFUSED"        # regex
 
 # structured metadata (no parsing)
-{namespace="expense", container="backend"} | level=~"error|fatal"             # backend errors
+{namespace="expense", container="backend"} | level="error"                    # backend errors
 
 # JSON fields
 {namespace="expense", container="backend"} | json | err_code=~"ENOTFOUND|ECONNREFUSED|ETIMEDOUT|PROTOCOL_CONNECTION_LOST"
@@ -597,7 +721,7 @@ Undo: `kubectl delete -f drills/logs/L4-noisy-stream.yaml`.
 {namespace="expense", container="frontend"} | json | __error__="" | request_time > 0.5
 
 # numbers from logs
-sum by (route) (count_over_time({namespace="expense", container="backend"} | level=~"error|fatal" | json [5m]))      # errors by route
+sum by (route) (count_over_time({namespace="expense", container="backend"} | level="error" | json [5m]))          # errors by route
 sum by (err_code) (count_over_time({namespace="expense", container="backend"} | json | err_code != "" [5m]))        # errors by code
 sum by (status) (count_over_time({namespace="expense", container="frontend"} | json | __error__="" [1m]))         # requests by status
 topk(10, sum by (pod, container) (bytes_over_time({namespace=~".+"}[5m])))                                         # noisiest streams
@@ -613,7 +737,7 @@ Selector = labels, from the index (fast). Everything after `|` scans the chunks 
 
 ---
 
-## Part H — Log alerts and who owns them
+## Part H: Log alerts, who owns them, and seeing them in Slack
 
 Loki's **ruler** evaluates LogQL rules every minute and sends firing alerts to **the same Alertmanager**, so they follow the **same route tree** and land in the **same channels** as metric alerts.
 
@@ -623,11 +747,13 @@ In the team's own namespace: `k8s/expense/monitoring/loki-rules.yaml` (ConfigMap
 
 | Alert | Fires when | Sev | Channel |
 | --- | --- | --- | --- |
-| `BackendErrorLogsHigh` | more than 10 backend `error` / `fatal` lines in 5 min | warning | `#expense-alerts` |
-| `BackendCannotReachMySQL` | any backend line with `err_code` = `ENOTFOUND`, `ECONNREFUSED`, `ETIMEDOUT` or `PROTOCOL_CONNECTION_LOST` in 2 min | critical (+ e-mail) | `#expense-alerts` |
-| `FrontendServing5xx` | more than 20 frontend JSON lines with `status >= 500` in 5 min | warning | `#expense-alerts` |
+| `BackendErrorLogsHigh` | more than 10 backend `error` lines in 5 min, for 2 min | warning | `#expense-alerts` |
+| `BackendCannotReachMySQL` | any backend line with `err_code` = `ENOTFOUND`, `ECONNREFUSED`, `ETIMEDOUT` or `PROTOCOL_CONNECTION_LOST` in 2 min, for 1 min | critical (+ e-mail) | `#expense-alerts` |
+| `FrontendServing5xx` | more than 20 frontend JSON lines with `status >= 500` in 5 min, for 2 min | warning | `#expense-alerts` |
 
-**Important:** the namespace stamping we saw for PrometheusRules is done by the Prometheus Operator, and **Loki's rules don't go through it**. So every LogQL alert carries its own `team: expense` and `namespace: expense` labels. Without them the alert can't be routed and ends in `#platform-alerts` via the catch-all. Each alert also carries a `logql` annotation: the Slack message shows the query to paste into Explore.
+**Important:** the namespace stamping we saw for PrometheusRules is done by the Prometheus Operator, and **Loki's rules don't go through it**. So every LogQL alert carries its own `team: expense` and `namespace: expense` labels. Without them the alert can't be routed to the expense team. Each alert also carries a `logql` annotation: the Slack message prints the query to paste into Explore.
+
+Log alerts are **not** on Prometheus's `/alerts` page (Loki evaluates them). See them while Pending/Firing in Grafana → **Alerting → Alert rules** (Loki datasource), and once firing in the Alertmanager UI.
 
 ### H2. The platform's pipeline alerts
 
@@ -635,10 +761,10 @@ In the team's own namespace: `k8s/expense/monitoring/loki-rules.yaml` (ConfigMap
 
 | Alert | Means | Channel |
 | --- | --- | --- |
-| `LokiDown` | the log server is gone: nobody can search, Alloy is buffering | `#platform-alerts` + e-mail |
+| `LokiDown` | the log server is gone: nobody can search, no log alert can fire, Alloy is buffering | `#platform-alerts` + e-mail |
 | `AlloyNotOnEveryNode` | some node's logs aren't collected | `#platform-alerts` |
 | `LokiRejectingLogs` | a limit is hit (by reason) | `#platform-alerts` |
-| `AlloyCannotSendLogs` | pushes failing | `#platform-alerts` |
+| `AlloyCannotSendLogs` | Alloy gave up on lines after its retries | `#platform-alerts` |
 | `LokiS3Errors` | Loki can't write to / read from S3 | `#platform-alerts` + e-mail |
 
 ### H3. Ownership, updated
@@ -652,78 +778,205 @@ In the team's own namespace: `k8s/expense/monitoring/loki-rules.yaml` (ConfigMap
 
 The pipeline file is the platform's because it is one shared pipe for every namespace: one team's change could break everyone's logs.
 
-### H4. Hands-on (drill L6): one cause, metric and log alerts together
+### H4. Drill L6: MySQL down, metric and log alerts → Slack `#expense-alerts` (`drills/logs/L6-mysql-down-logs.md`)
+
+Metrics say **that** MySQL is down; the backend's log lines say **what the users got**.
+
+**Terminal 1: user traffic.** A sign-in every half second, wrong password on purpose (with a working database it is a 401, and it always queries the database first):
+
+```bash
+source /etc/profile.d/expense.sh
+while true; do
+  curl -s -o /dev/null -w '%{http_code} ' -X POST "https://expense.$DOMAIN/api/auth/signin" \
+    -H 'content-type: application/json' -d '{"email":"drill@example.com","password":"not-the-password"}'
+  sleep 0.5
+done
+```
+
+You see `401 401 401 …`. Leave it running.
+
+**Terminal 2: break MySQL.**
 
 ```bash
 kubectl -n expense scale statefulset/mysql --replicas=0
-bash drills/logs/L6-signin-loop.sh            # keeps sending sign-in requests through the ALB for 3 minutes
 ```
 
-Why the loop: once MySQL is gone, readiness takes the backend pods out of the Service within ~30 s, and then **no request reaches the backend, so nothing is logged**. "No logs" can mean "no traffic", not "no problem". The loop keeps requests coming so there are errors to see.
+Terminal 1 changes to `500` (the backend can't reach the database) and within ~30 s to `502`/`503` (the backend's readiness failed, its pods left the Service, nginx has no upstream).
 
-- `#expense-alerts`: `MySQLDown` (metric) and `BackendCannotReachMySQL` (log) within the same minute.
-- Explore: `{namespace="expense", container="backend"} | json | err_code != "" | line_format "{{.err_code}} {{.req_method}} {{.route}} {{.request_id}}"` → `ENOTFOUND POST /api/auth/signin …`
-- Explore: `{namespace="expense", container="frontend"} | json | __error__="" | status >= 500`: the users' failed requests, at the same moment.
-- **Expense / Logs** → *MySQL errors by err_code* jumps.
+**Expect in Slack `#expense-alerts`:**
 
-**Read the error before you guess:** the code is `ENOTFOUND` (the **name** doesn't exist), not `ECONNREFUSED` (the server refused). MySQL sits behind a **headless** Service: with 0 pods, the DNS name `mysql` has no address at all.
+| ≈ after the scale-down | Alert | From | Severity |
+| --- | --- | --- | --- |
+| 1–2 min | `MySQLDown` | Prometheus (`mysql_up`) | critical (+ e-mail) |
+| 1–2 min | `StatefulSetScaledToZero` | Prometheus (pod health) | warning |
+| 2–3 min | `BackendCannotReachMySQL` (the message shows the LogQL) | **Loki** (`err_code` in backend lines) | critical (+ e-mail) |
+| 3–4 min | `BackendErrorLogsHigh` | **Loki** (backend `error` lines) | warning |
+| 3–4 min | `FrontendServing5xx` | **Loki** (frontend `status >= 500`) | warning |
+| 1–4 min | `ProbeFailed`, backend `PodNotReady` … | Prometheus | — |
 
-Restore: `kubectl -n expense scale statefulset/mysql --replicas=1`. Correlating these by hand is the job of the AIOps agent in a later session.
+Nothing in `#platform-alerts`: it's the expense team's database.
 
-### H5. Hands-on (drill L7): Loki down, nothing lost
+**Show in Explore** while it's broken. Every failed request is one JSON line; the error code is a field:
+
+```logql
+{namespace="expense", container="backend"} | json | err_code != ""
+  | line_format "{{.err_code}} {{.req_method}} {{.route}} {{.request_id}}"
+```
+
+```text
+ENOTFOUND POST /api/auth/signin 9b1e4d7c2a5f48e3b6d0c8a1f2e3d4c5
+```
+
+```logql
+sum by (err_code) (count_over_time({namespace="expense", container="backend"} | json | err_code != "" [1m]))
+{namespace="expense", container="frontend"} | json | __error__="" | status >= 500
+```
+
+**Expense / Logs** → *MySQL errors / min by err_code*, *Backend errors / min by route*. Copy one `request_id` for drill L9.
+
+Teaching points:
+- **Read the error before you guess:** `ENOTFOUND` = the **name** `mysql` doesn't exist (a headless Service with 0 pods has no DNS address), not `ECONNREFUSED` (a server refusing). `ECONNREFUSED` and `PROTOCOL_CONNECTION_LOST` show up only in the first seconds, while MySQL stops.
+- **No logs ≠ no problem:** after ~30 s no request reaches the backend (it left the Service), so it logs nothing. The log alerts resolve **while MySQL is still down**; `MySQLDown` stays. That is why the drill needs the traffic loop, and why we keep both kinds of alerts.
+
+**Undo:**
 
 ```bash
-kubectl -n monitoring scale statefulset loki --replicas=0      # Helm made it, not the Operator: it stays at 0
-# wait 3 minutes; generate some app traffic (log in, add an expense)
-kubectl -n monitoring scale statefulset loki --replicas=1
+kubectl -n expense scale statefulset/mysql --replicas=1
+# terminal 1 goes back to 401 → Ctrl-C
 ```
 
-- `#platform-alerts`: `[platform] LokiDown`, then resolved.
-- Alloy logs during the outage: push failures and retries.
-- After Loki is back: Explore over the outage window shows the lines **from those 3 minutes**: Alloy kept its position in each file and sent them late.
+`[RESOLVED]` messages follow in `#expense-alerts` within a few minutes.
 
-(If something was changed by hand, `terraform plan` shows the drift; `terraform apply` puts everything back.)
+### H5. One cause, many alerts: noise and inhibition
 
-### H6. Hands-on (drill L9): follow one request
+L6 sends about six messages for **one** problem. Our expense route groups by `[alertname, namespace]`, so every alert name is its own Slack message. In class that is on purpose (metrics and logs side by side). In a real team, one incident should page once.
 
-1. Open the app, add an expense.
-2. Explore: `{namespace="expense", container="frontend"} | json | __error__="" | method="POST"` → open the newest line → copy its `request_id`.
-3. Explore: `{namespace="expense"} |= "<that request_id>"` → **two lines**: nginx's and the backend's, the same request seen by two services.
-4. Or use **Expense / Logs** → *Follow one request* → paste the id in the `request_id` box.
+**Why not delete the log alert?** `BackendCannotReachMySQL` is not a pure duplicate. `mysql_up` comes from the exporter sidecar, which talks to MySQL over localhost inside the same pod: if MySQL runs but the backend can't reach it (DNS, a NetworkPolicy, a wrong password, a broken Service), `MySQLDown` never fires. The log alert catches that.
 
-This is the first step towards tracing: one id across services. Next session, traces show the same request as a timeline, with the time spent in each service and in MySQL.
+So: **mute the effects only while the cause is firing.** That is an Alertmanager **inhibit rule**, in the team's `AlertmanagerConfig` (`k8s/expense/monitoring/alertmanagerconfig.yaml.tftpl`, under `spec:`). Not in the repo yet; this is the next change:
+
+```yaml
+  inhibitRules:
+    - sourceMatch:                                   # the cause
+        - { name: alertname, value: MySQLDown, matchType: "=" }
+      targetMatch:                                   # its effects
+        - name: alertname
+          value: "BackendCannotReachMySQL|BackendErrorLogsHigh|FrontendServing5xx|ProbeFailed|PodNotReady"
+          matchType: "=~"
+      equal: [namespace]
+```
+
+- While `MySQLDown` fires: Slack gets the causes (`MySQLDown`, `StatefulSetScaledToZero`); the effects show as **inhibited** in the Alertmanager UI, not in Slack.
+- MySQL up but unreachable: `MySQLDown` doesn't fire, so `BackendCannotReachMySQL` still pages.
+- The Operator adds `namespace="expense"` to both sides: this rule can't mute another team's alerts.
+- An effect that fires **before** its cause still goes out once. Here the cause comes first (1–2 min vs 2–4 min).
+
+The other tool is grouping: `groupBy: [namespace]` puts all firing expense alerts into one message (the title template must then stop using `CommonLabels.alertname`).
+
+### H6. Drill L7: Loki down, nothing lost → Slack `#platform-alerts` (`drills/logs/L7-loki-down.md`)
+
+While Loki is down, Alloy keeps its read position in each file and retries (back-off 0.5 s … 5 min, about 8 minutes in total). A short outage is a delay, not a gap.
+
+```bash
+date -u +%H:%M:%S                                                  # note the time
+kubectl -n monitoring scale statefulset/loki --replicas=0          # Helm made it: it stays at 0, its volume stays
+
+# make some log lines while it is down (one minute of traffic)
+for i in $(seq 1 30); do curl -s -o /dev/null "https://expense.$DOMAIN/?drill=l7-$i"; sleep 2; done
+
+# 3 minutes after the scale-down, start it again
+kubectl -n monitoring scale statefulset/loki --replicas=1
+kubectl -n monitoring rollout status statefulset/loki
+```
+
+| ≈ | Expect | Where |
+| --- | --- | --- |
+| 2–3 min after scale-down | **`[FIRING] [platform] LokiDown`** (critical, + e-mail) | **Slack `#platform-alerts`** |
+| during the outage | Alloy *Send failures* on every node | **Platform / Logging pipeline** → Alloy |
+| 1–2 min after restart | **`[RESOLVED] LokiDown`** | Slack `#platform-alerts` |
+| 1 min after restart | the `?drill=l7-N` requests, at their original times: no gap | Explore: `{namespace="expense", container="frontend"} \|= "drill=l7"` |
+
+While Loki is down its ruler is down too: **no log alert can fire**. The Prometheus alert `LokiDown` covers that blind spot: the platform watches its own pipeline.
+
+On the way down Loki flushes the chunks it holds to S3: `aws s3 ls s3://$BUCKET/ --recursive | tail -5` shows new objects. Keep the outage under ~8 minutes; longer and Alloy gives up on old batches (`AlloyCannotSendLogs`, reason `ingester_error`): a real gap.
+
+### H7. Drill L9: follow one request (`drills/logs/L9-follow-one-request.md`)
+
+nginx gives every request a `request_id`, writes it into its JSON line and sends it to the backend as `X-Request-ID`; the backend logs the same id and returns it in the response header.
+
+```bash
+curl -s -o /dev/null -D - -X POST "https://expense.$DOMAIN/api/auth/signin" \
+  -H 'content-type: application/json' -d '{"email":"drill@example.com","password":"not-the-password"}' \
+  | grep -i '^x-request-id'
+# x-request-id: 5f0c2a9e8d7b4c61a3e2f1d0c9b8a7e6
+```
+
+Explore: `{namespace="expense"} |= "5f0c2a9e8d7b4c61a3e2f1d0c9b8a7e6"` (or **Expense / Logs** → *Follow one request* → paste the id):
+
+| Expect | Why |
+| --- | --- |
+| exactly two lines: `container="frontend"` and `container="backend"` | one request, one line per hop |
+| frontend: `status`, `request_time` (seconds), `upstream_response_time` | what the user got, total time |
+| backend: `route`, `res.statusCode`, `responseTime` (ms), `level` | the backend's own time |
+| `request_time` ≥ `responseTime` / 1000 | the difference is nginx + network |
+
+With a failure: take a `request_id` from drill L6 → the backend line has `err_code: ENOTFOUND`, the frontend line `"status":500`, same request. One search answers "what did the user get, and why".
+
+Where it stops: health checks have no lines; static files never reach the backend (one line only); inside the backend there is one line per request, not per database query. For the time spent in each step you need traces (next session).
+
+### H8. If the Slack message doesn't come
+
+| Check | Where | Means |
+| --- | --- | --- |
+| Is the rule loaded? | Prometheus `/rules`; Loki: `curl -s localhost:3100/loki/api/v1/rules` (port-forward, A2) | not loaded = file or label problem (`release: kps`, `loki_rule: "1"`) |
+| Is it Pending or Firing? | Prometheus `/alerts`; Grafana → Alerting → Alert rules (Loki) | Pending = wait for `for:` |
+| Did Alertmanager get it? | Alertmanager UI, search the name | not there = the rule never fired |
+| Which channel? | its labels: `team=expense, namespace=expense` → `#expense-alerts`; `team=platform` → `#platform-alerts` | wrong labels = wrong channel |
+| Silenced / inhibited? | Alertmanager UI → Silences; tick **Inhibited** | muted on purpose |
+| Log alert never fires | Explore: run the rule's `logql` yourself | no lines = no traffic (L6 needs the sign-in loop) |
+| Fired, no Slack at all | `kubectl -n monitoring logs alertmanager-kps-alertmanager-0 \| grep -i slack` | webhook wrong in `terraform.tfvars` |
 
 ---
 
-## Part I — Where to look
+## Part I: Where to look
 
 | Dashboard (folder) | For |
 | --- | --- |
 | **Platform / Logging pipeline** (Platform) | Is the pipe healthy? Alloy read / dropped by reason / sent / failures; Loki received / discarded by reason / streams; chunks flushed; S3 errors; watch updates |
-| **Expense / Logs** (Expense App) | Our logs: live view, errors by route, MySQL errors by `err_code`, slowest backend and frontend requests, frontend requests by status, noisiest streams, *Follow one request* (`request_id` box) |
-| **Platform / Pod health** (Platform) | Each pod row now has a **Logs** link: opens Explore with that pod's lines |
+| **Expense / Logs** (Expense App) | Our logs: live view, errors by route, MySQL errors by `err_code`, slowest requests, frontend requests by status, noisiest streams, *Follow one request* (`request_id` box) |
+| **Platform / Pod health** (Platform) | Each pod row has a **Logs** link: opens Explore with that pod's lines |
 | Explore → Loki | Ad-hoc LogQL (Part G) |
 | Alloy UI (`port-forward ds/alloy 12345`) | The pipeline graph; live debugging per component |
 
 ### All drills at a glance
 
-| Drill | Shows | Part |
-| --- | --- | --- |
-| L1 watch | list + watch, chunked HTTP, events only on change | C |
-| L2 files on the node | one file per container, restart count, UID in the path | B |
-| L3 pod replaced | logs outlive pods | E |
-| L4 noisy stream | per-stream limit, `429`, `LokiRejectingLogs` → `#platform-alerts` | F |
-| L5 drop rules | drop at the source vs in the pipeline, counted by reason | D |
-| L6 MySQL down | metric + log alerts together, `ENOTFOUND`, "no logs ≠ no problem" | H |
-| L7 Loki down | Alloy resends after an outage | H |
-| L8 formats | plain text vs JSON; two formats in one stream; `\| pattern` | B2 |
-| L9 follow one request | one `request_id` in frontend and backend | H |
+| Drill | File | Shows | Slack | Part |
+| --- | --- | --- | --- | --- |
+| L1 watch | `L1-watch.md` | list + watch, chunked HTTP, events only on change | — | C |
+| L2 files on the node | `L2-files-on-node.md` | one file per container, restart count, UID in the path | — | B |
+| L3 pod replaced | `L3-pod-replaced.md` | logs outlive pods | — | E |
+| L4 noisy stream | **`L4-noisy-stream.yaml`** (apply) | per-stream limit, `429` | `#platform-alerts`: `LokiRejectingLogs` | F |
+| L5 drop rules | `L5-drop-rules.md` | drop at the source vs in the pipeline, counted by reason | — | D |
+| L6 MySQL down | `L6-mysql-down-logs.md` | metric + log alerts, `ENOTFOUND`, "no logs ≠ no problem" | `#expense-alerts`: `MySQLDown`, `BackendCannotReachMySQL`, `BackendErrorLogsHigh`, `FrontendServing5xx` … | H4 |
+| L7 Loki down | `L7-loki-down.md` | Alloy resends after an outage | `#platform-alerts`: `LokiDown` | H6 |
+| L8 formats | `L8-formats.md` | plain text vs JSON; two formats in one stream; `\| pattern` | — | B2 |
+| L9 follow one request | `L9-follow-one-request.md` | one `request_id` in frontend and backend | — | H7 |
 
-Cleanup after drills: `kubectl -n expense delete deploy,job,pod,pvc -l drill=true`, scale MySQL back to 1 and Loki back to 1 if left at 0.
+**Cleanup after the drills:**
+
+```bash
+kubectl -n expense delete pod,deploy,job -l drill=true --ignore-not-found
+kubectl -n expense scale statefulset/mysql --replicas=1
+kubectl -n expense scale deploy/backend --replicas=2
+kubectl -n monitoring scale statefulset/loki --replicas=1
+kubectl -n default get pods -o name | grep node-debugger | xargs -r kubectl -n default delete
+```
+
+Then `terraform plan` (laptop) should say **No changes**.
 
 ---
 
-## Part J — Day to day and end of class
+## Part J: Day to day and end of class
 
 | You want to… | Edit | Then |
 | --- | --- | --- |
@@ -731,7 +984,8 @@ Cleanup after drills: `kubectl -n expense delete deploy,job,pod,pvc -l drill=tru
 | Change the backend's logs | the backend's code (app repo) → new image tag → `k8s/expense/app/backend.yaml` | `terraform apply` |
 | Drop another kind of noise in the pipeline | `k8s/platform/alloy/config.alloy` → new `stage.drop` with its own reason | `terraform apply`; watch *dropped by reason* |
 | Change retention or limits | `k8s/platform/loki-values.yaml.tftpl` → `limits_config` | `terraform apply` |
-| Add a team log alert | `k8s/expense/monitoring/loki-rules.yaml` (keep `team` and `namespace` labels) | `terraform apply`; check Loki's ruler loaded it |
+| Add a team log alert | `k8s/expense/monitoring/loki-rules.yaml` (keep `team` and `namespace` labels) | `terraform apply`; check Loki's ruler loaded it (A2) |
+| Mute effects while a cause fires | `k8s/expense/monitoring/alertmanagerconfig.yaml.tftpl` → `inhibitRules` (H5) | `terraform apply`; check the Alertmanager UI → Status |
 | Add a log panel | export JSON → `k8s/expense/dashboards/` | `terraform apply` |
 
 **End of class (two steps, until the destroy fix is confirmed):**
@@ -758,19 +1012,22 @@ done
 
 | Error | Cause | Fix |
 | --- | --- | --- |
+| `kubectl apply -f drills/logs/L5-….yaml`: not found | only L4 is a YAML; the others are `.md` steps | `cat drills/logs/L5-drop-rules.md`, or follow this guide |
 | `terraform apply` waits on the backend rollout and fails | backend image `eks-1.1.0` not found on Docker Hub | the app team pushes the image first; `docker manifest inspect joindevops/expense-backend:eks-1.1.0` |
+| `scripts/check.sh --live`: `missing tool: amtool` | promtool / amtool / yq not on the workstation | install them (Prometheus and Alertmanager release archives, into `/usr/local/bin`) |
 | Explore → Loki: "no data" for `{namespace="expense"}` | Alloy not running on that node, or can't reach Loki | `kubectl -n monitoring get pods -l app.kubernetes.io/name=alloy -o wide`; Alloy logs; Logging pipeline → send failures |
 | `{container="nginx"}` returns nothing | the container is called `frontend` | `{namespace="expense", container="frontend"}` |
 | Frontend logs still plain text | the pods weren't rolled (subPath never reloads) | check the `config-hash` annotation changed; `kubectl -n expense rollout status deploy/frontend` |
-| New frontend pods crash after a config change | nginx config error | `kubectl -n expense logs deploy/frontend -c frontend`; run the `nginx -t` check (B2); the old pods keep serving meanwhile |
+| New frontend pods crash after a config change | nginx config error | `kubectl -n expense logs deploy/frontend -c frontend`; run the `nginx -t` check (B2) |
 | Backend logs plain text | old image still running | `kubectl -n expense get deploy backend -o jsonpath='{..image}'` must be `eks-1.1.0` |
-| `\| json` shows `__error__="JSONParserErr"` | that line isn't JSON (nginx error log, MySQL) | add `\| __error__=""` to keep only JSON lines, or query that line as text |
-| `\| json \| level="error"` returns nothing | after `\| json` the line's level is `level_extracted` | use `\| level="error"` **before** `\| json` (structured metadata), or `level_extracted` |
+| `\| json` shows `__error__="JSONParserErr"` | that line isn't JSON (nginx error log, MySQL) | add `\| __error__=""`, or query that line as text |
+| `\| json \| level="error"` returns nothing | after `\| json` the line's level is `level_extracted` | use `\| level="error"` **before** `\| json` |
+| MySQL `\| pattern … \| prio="ERROR"` returns nothing | a healthy MySQL logs almost nothing | widen the range; `prio != "Note"` |
 | Loki logs: `NoCredentialProviders` / `AccessDenied` (S3) | Pod Identity association or IAM policy missing | `aws eks list-pod-identity-associations --cluster-name <cluster>`; check the role's S3 policy |
 | S3 bucket empty after install | chunks not flushed yet (idle 30 min / max 2 h) | wait, or generate traffic; it's normal |
 | Alloy logs: `429` | a Loki limit (Part F) | Logging pipeline → discarded by reason; drop noise or raise the limit |
-| Log alert fires but lands in `#platform-alerts` | the LogQL rule has no `team` / `namespace` labels | add them in `loki-rules.yaml` (H1) |
-| Log alert never fires | rule not loaded (missing `loki_rule: "1"` label) or LogQL error | Loki ruler API / Loki logs; test the query in Explore first |
+| Log alert fires but lands in the wrong channel | the LogQL rule has no `team` / `namespace` labels | add them in `loki-rules.yaml` (H1) |
+| Log alert never fires | rule not loaded, or no matching lines | H8 |
 | Drill L6 shows no backend errors | no traffic reaches the backend once readiness fails | run the sign-in loop (H4) |
-| `kubectl debug node/…` pod left behind | debug pods aren't removed on exit | `kubectl get pods -A \| grep node-debugger` → delete |
+| `kubectl debug node/…` pod left behind | debug pods aren't removed on exit | `kubectl -n default get pods \| grep node-debugger` → delete |
 | Destroy hangs on TargetGroupBindings | load balancer controller can't release them | Part J |
